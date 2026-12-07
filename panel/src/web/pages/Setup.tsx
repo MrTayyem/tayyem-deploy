@@ -15,6 +15,8 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
   const [step, setStep] = useState(0);
   const [code, setCode] = useState("");
   const [token, setToken] = useState("");
+  const [tunnelToken, setTunnelToken] = useState("");
+  const [separate, setSeparate] = useState(false);
   const [info, setInfo] = useState<Inspect | null>(null);
   const [zoneId, setZoneId] = useState("");
   const [mode, setMode] = useState<"tunnel" | "public">("tunnel");
@@ -47,7 +49,7 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
         setStep(3);
       } else {
         const r = await api<{ panelUrl: string }>("/setup/finish", {
-          body: { code, token, zoneId, mode, panelHost, email: email || null, username, password },
+          body: { code, token, tunnelToken: separate ? tunnelToken : null, zoneId, mode, panelHost, email: email || null, username, password },
         });
         onDone(r.panelUrl);
       }
@@ -98,6 +100,15 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
               >
                 <input id="token" type="password" className="input font-mono" value={token} onChange={(e) => setToken(e.target.value)} autoFocus required autoComplete="off" />
               </Field>
+              <label className="flex items-center gap-2 text-sm text-zinc-300">
+                <input type="checkbox" checked={separate} onChange={(e) => setSeparate(e.target.checked)} className="size-4 accent-indigo-500" />
+                The tunnel permission is on a different token
+              </label>
+              {separate && (
+                <Field label="Tunnel token" htmlFor="tunnelToken" hint="A token with Account → Cloudflare Tunnel → Edit. Only used for the tunnel.">
+                  <input id="tunnelToken" type="password" className="input font-mono" value={tunnelToken} onChange={(e) => setTunnelToken(e.target.value)} required autoComplete="off" />
+                </Field>
+              )}
             </>
           )}
 

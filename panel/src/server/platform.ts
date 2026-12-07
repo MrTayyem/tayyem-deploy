@@ -25,6 +25,12 @@ export function requirePlatform(): Platform {
   return p;
 }
 
+/** The tunnel can use its own token; without one, the main token is used. */
+export function cloudflareTunnelToken(): string {
+  const enc = getSetting<string>("cloudflareTunnelToken");
+  return enc ? decrypt(enc) : cloudflareToken();
+}
+
 export function cloudflareToken(): string {
   const enc = getSetting<string>("cloudflareToken");
   if (!enc) throw new Error("No Cloudflare token is saved.");

@@ -69,6 +69,8 @@ export interface FinishInput {
   username: string;
   password: string;
   token: string;
+  /** Optional separate token with Account → Cloudflare Tunnel → Edit. */
+  tunnelToken?: string | null;
   zoneId: string;
   mode: "tunnel" | "public";
   panelHost: string;
@@ -92,26 +94,27 @@ export async function finishSetup(input: FinishInput, log: (msg: string) => void
 
   let tunnelId: string | null = null;
   let ip: string | null = null;
+  const tt = input.tunnelToken?.trim() || input.token;
   if (input.mode === "tunnel") {
     // A retry after a failed attempt reuses the tunnel it already made.
     tunnelId = getSetting<string>("setupTunnelId") ?? null;
-    if (!tunnelId || !(await tunnelExists(input.token, zone.accountId, tunnelId))) {
+    if (!tunnelId || !(await tunnelExists(tt, zone.accountId, tunnelId))) {
       log("Creating the Cloudflare tunnel");
       try {
-        tunnelId = await createTunnel(input.token, zone.accountId, `tayyem-deploy-${os.hostname()}-${installId}`.slice(0, 60));
+        tunnelId = await createTunnel(tt, zone.accountId, `tayyem-deploy-${os.hostname()}-${installId}`.slice(0, 60));
       } catch (err) {
         if (err instanceof CloudflareError && /not allowed|authentication/i.test(err.message)) {
           throw new CloudflareError(
-            "The token can't create Cloudflare tunnels. In Cloudflare, edit the token and add the permission Account → Cloudflare Tunnel → Edit, then press Finish setup again (the token stays the same).",
+            "The token can't create Cloudflare tunnels. In Cloudflare, add an Account policy with Cloudflare Tunnel → Edit to the token, or enter a separate tunnel token in step 2. Then press Finish setup again.",
           );
         }
         throw err;
       }
       setSetting("setupTunnelId", tunnelId);
     }
-    await configureTunnel(input.token, zone.accountId, tunnelId, `http://${ROUTER_CONTAINER}:80`);
+    await configureTunnel(tt, zone.accountId, tunnelId, `http://${ROUTER_CONTAINER}:80`);
     log("Starting the tunnel connector");
-    await ensureTunnelContainer(await tunnelToken(input.token, zone.accountId, tunnelId));
+    await ensureTunnelContainer(await tunnelToken(tt, zone.accountId, tunnelId));
   } else {
     ip = await publicIp();
     if (!ip) throw new Error("Couldn't find this server's public IP address.");
@@ -131,6 +134,7 @@ export async function finishSetup(input: FinishInput, log: (msg: string) => void
   };
 
   setSetting("cloudflareToken", encrypt(input.token));
+  if (input.tunnelToken?.trim()) setSetting("cloudflareTunnelToken", encrypt(input.tunnelToken.trim()));
   log(`Pointing ${panelHost} at this server`);
   platform.panelRecordId = await pointHostname(platform, panelHost);
   setSetting("platform", platform);

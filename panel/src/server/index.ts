@@ -53,7 +53,7 @@ import {
   startContainer,
   stopContainer,
 } from "./docker.ts";
-import { cloudflareToken, forgetHostname, getPlatform, normalizeHostname, pointHostname, requirePlatform, syncRouter } from "./platform.ts";
+import { cloudflareTunnelToken, forgetHostname, getPlatform, normalizeHostname, pointHostname, requirePlatform, syncRouter } from "./platform.ts";
 import { routerReachable } from "./router.ts";
 import { encrypt } from "./secrets.ts";
 import { ensureSetupCode, finishSetup, inspectCloudflare, setupCodeValid } from "./setup.ts";
@@ -211,6 +211,7 @@ app.post("/api/setup/finish", async (request, reply) => {
       username: z.string().max(40),
       password: z.string().max(200),
       token: z.string().trim().min(20).max(200),
+      tunnelToken: z.string().trim().max(200).optional().nullable(),
       zoneId: z.string().max(64),
       mode: z.enum(["tunnel", "public"]),
       panelHost: z.string().max(253),
@@ -444,7 +445,7 @@ app.get("/api/apps/:id/logs/stream", async (request, reply) => {
 app.get("/api/settings", async () => {
   const p = requirePlatform();
   const [host, router, tunnelContainer] = await Promise.all([hostInfo(), routerReachable(), containerState(TUNNEL_CONTAINER)]);
-  const tunnel = p.mode === "tunnel" && p.tunnelId ? await tunnelStatus(cloudflareToken(), p.accountId, p.tunnelId) : null;
+  const tunnel = p.mode === "tunnel" && p.tunnelId ? await tunnelStatus(cloudflareTunnelToken(), p.accountId, p.tunnelId) : null;
   return {
     version: VERSION,
     mode: p.mode,
@@ -510,7 +511,7 @@ async function bootstrap() {
     if (!st?.running) {
       app.log.info("Starting the tunnel connector");
       const { tunnelToken } = await import("./cloudflare.ts");
-      await ensureTunnelContainer(await tunnelToken(cloudflareToken(), p.accountId, p.tunnelId)).catch((err) => app.log.error(err, "tunnel"));
+      await ensureTunnelContainer(await tunnelToken(cloudflareTunnelToken(), p.accountId, p.tunnelId)).catch((err) => app.log.error(err, "tunnel"));
     }
   }
 }
