@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, errorText, type State } from "../api";
+import { api, errorText, type GithubLink, type State } from "../api";
+import { AutoDeployToggle, BranchSelect, RepoPicker } from "../github";
 import { BuildSettings, EnvEditor, MEMORY_OPTIONS, emptyBuild, fromRows, type BuildFields, type EnvRow } from "../forms";
 import { navigate } from "../router";
 import { Alert, Button, Field, PageHeader, Section, cx } from "../ui";
@@ -7,7 +8,7 @@ import { Alert, Button, Field, PageHeader, Section, cx } from "../ui";
 type Kind = "git" | "image" | "upload";
 
 const SOURCES: { kind: Kind; title: string; text: string }[] = [
-  { kind: "git", title: "GitHub repository", text: "Build from a repo. Public, or private with a token." },
+  { kind: "git", title: "Git repository", text: "Build from GitHub or any git host. Redeploys on every push." },
   { kind: "image", title: "Docker image", text: "Run a ready image, like nginx or ghcr.io/you/app." },
   { kind: "upload", title: "Upload a zip", text: "A website or project from your computer." },
 ];
@@ -18,6 +19,9 @@ export function NewApp() {
   const [repo, setRepo] = useState("");
   const [branch, setBranch] = useState("main");
   const [token, setToken] = useState("");
+  const [gitFrom, setGitFrom] = useState<"github" | "url">("github");
+  const [github, setGithub] = useState<GithubLink | null>(null);
+  const [autoDeploy, setAutoDeploy] = useState(true);
   const [image, setImage] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [build, setBuild] = useState<BuildFields>(emptyBuild);
@@ -37,7 +41,7 @@ export function NewApp() {
   // Suggest a name and address from the repository.
   useEffect(() => {
     if (kind !== "git") return;
-    const m = /github\.com\/[^/]+\/([^/#?]+?)(?:\.git)?\/?$/.exec(repo.trim());
+    const m = /\/([^/#?]+?)(?:\.git)?\/?$/.exec(repo.trim());
     if (m) {
       setName((n) => n || m[1]);
       setHostname((h) => h || m[1].toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
@@ -49,11 +53,14 @@ export function NewApp() {
     setError(null);
     if (kind === "upload" && !file) return setError("Choose a zip file to upload.");
     if (kind === "image" && !port) return setError("Enter the port the image listens on.");
+    if (kind === "git" && gitFrom === "github" && !github) return setError("Pick a repository.");
     setBusy(true);
     try {
       const source =
         kind === "git"
-          ? { type: "git", repo, branch, token: token || undefined, ...build }
+          ? gitFrom === "github" && github
+            ? { type: "git", repo: `https://github.com/${github.fullName}.git`, github, branch, autoDeploy, ...build }
+            : { type: "git", repo, branch, token: token || undefined, autoDeploy, ...build }
           : kind === "image"
             ? { type: "image", image }
             : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir };
@@ -96,17 +103,57 @@ export function NewApp() {
         <div className="space-y-4">
           {kind === "git" && (
             <>
-              <Field label="Repository address" htmlFor="repo">
-                <input id="repo" className="input font-mono" placeholder="https://github.com/you/project" value={repo} onChange={(e) => setRepo(e.target.value)} required />
-              </Field>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Branch" htmlFor="branch">
-                  <input id="branch" className="input font-mono" value={branch} onChange={(e) => setBranch(e.target.value)} required />
-                </Field>
-                <Field label="Access token (private repos only)" htmlFor="token" hint="A GitHub fine-grained token with read access to this repo's contents.">
-                  <input id="token" type="password" className="input font-mono" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" />
-                </Field>
+              <div className="inline-flex rounded-lg border border-zinc-700 p-0.5 text-sm" role="tablist" aria-label="Repository from">
+                {(
+                  [
+                    ["github", "From my GitHub"],
+                    ["url", "Any repository address"],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    aria-selected={gitFrom === k}
+                    onClick={() => setGitFrom(k)}
+                    className={cx("rounded-md px-3 py-1.5 transition", gitFrom === k ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200")}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
+              {gitFrom === "github" ? (
+                <>
+                  <RepoPicker
+                    value={github}
+                    onPick={(r) => {
+                      setGithub({ installationId: r.installationId, fullName: r.fullName });
+                      setBranch(r.defaultBranch);
+                      setRepo(`https://github.com/${r.fullName}`);
+                    }}
+                  />
+                  {github && (
+                    <Field label="Branch" htmlFor="branch">
+                      <BranchSelect id="branch" link={github} value={branch} onChange={setBranch} />
+                    </Field>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Field label="Repository address" htmlFor="repo">
+                    <input id="repo" className="input font-mono" placeholder="https://github.com/you/project" value={repo} onChange={(e) => setRepo(e.target.value)} required />
+                  </Field>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label="Branch" htmlFor="branch">
+                      <input id="branch" className="input font-mono" value={branch} onChange={(e) => setBranch(e.target.value)} required />
+                    </Field>
+                    <Field label="Access token (private repos only)" htmlFor="token" hint="A token with read access to this repo's contents.">
+                      <input id="token" type="password" className="input font-mono" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" />
+                    </Field>
+                  </div>
+                </>
+              )}
+              <AutoDeployToggle checked={autoDeploy} onChange={setAutoDeploy} viaGithub={gitFrom === "github"} />
             </>
           )}
           {kind === "image" && (

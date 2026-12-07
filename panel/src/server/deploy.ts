@@ -21,6 +21,7 @@ import { syncRouter } from "./platform.ts";
 import { prepareRecipe } from "./recipes.ts";
 import { decrypt } from "./secrets.ts";
 import { extractZip } from "./unzip.ts";
+import { githubRepoUrl, installationToken } from "./github.ts";
 
 export type DeployStatus = "queued" | "building" | "success" | "failed";
 
@@ -45,13 +46,14 @@ export const uploadPath = (slug: string) => path.join(UPLOADS_DIR, `${slug}.zip`
 let queue: Promise<void> = Promise.resolve();
 
 /** Queues a deploy. One build runs at a time, so a small server isn't overwhelmed. */
-export function startDeploy(appId: number, trigger: string): number {
+export function startDeploy(appId: number, trigger: string, commit?: string): number {
   const app = getApp(appId);
   if (!app) throw new Error("App not found.");
   const busy = db.prepare("SELECT id FROM deployments WHERE app_id = ? AND status IN ('queued','building')").get(appId) as { id: number } | undefined;
   if (busy) return busy.id;
   const id = Number(
-    db.prepare("INSERT INTO deployments (app_id, status, trigger, started_at) VALUES (?, 'queued', ?, ?)").run(appId, trigger, now()).lastInsertRowid,
+    db.prepare("INSERT INTO deployments (app_id, status, trigger, commit_sha, started_at) VALUES (?, 'queued', ?, ?, ?)").run(appId, trigger, commit ?? null, now())
+      .lastInsertRowid,
   );
   const run = () => runDeploy(id, appId);
   queue = queue.then(run, run);
@@ -124,10 +126,11 @@ async function runDeploy(id: number, appId: number) {
 
       if (app.source.type === "git") {
         const s = app.source;
-        const token = s.tokenEnc ? decrypt(s.tokenEnc) : null;
-        log(`\n▶ Fetching ${s.repo} (branch ${s.branch})`);
+        const token = s.github ? await installationToken(s.github.installationId) : s.tokenEnc ? decrypt(s.tokenEnc) : null;
+        const repo = s.github ? githubRepoUrl(s.github.fullName) : s.repo;
+        log(`\n▶ Fetching ${s.github ? s.github.fullName : s.repo} (branch ${s.branch})`);
         const auth = token ? ["-c", `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`] : [];
-        await run("git", [...auth, "clone", "--depth", "1", "--single-branch", "--branch", s.branch, "--", s.repo, src], {
+        await run("git", [...auth, "clone", "--depth", "1", "--single-branch", "--branch", s.branch, "--", repo, src], {
           env: { GIT_TERMINAL_PROMPT: "0" },
           log: raw,
           mask: token ? [token, Buffer.from(`x-access-token:${token}`).toString("base64")] : [],

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, duration, errorText, timeAgo, type AppDetail as Detail, type Deployment } from "../api";
 import { BuildSettings, EnvEditor, MEMORY_OPTIONS, fromRows, toRows, type BuildFields, type EnvRow } from "../forms";
+import { AutoDeployToggle, BranchSelect } from "../github";
 import { navigate } from "../router";
 import { Alert, Button, Field, LogBox, PageHeader, Section, StatusBadge, cx } from "../ui";
 
@@ -271,6 +272,7 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
   const [repo, setRepo] = useState(src.type === "git" ? src.repo : "");
   const [branch, setBranch] = useState(src.type === "git" ? src.branch : "");
   const [token, setToken] = useState("");
+  const [autoDeploy, setAutoDeploy] = useState(src.type === "git" ? Boolean(src.autoDeploy) : false);
   const [image, setImage] = useState(src.type === "image" ? src.image : "");
   const [build, setBuild] = useState<BuildFields>(
     src.type === "image" ? { rootDir: "", kind: "auto", buildCommand: "", outputDir: "", dockerfile: "" } : { dockerfile: "", ...src, ...(src.type === "git" ? { dockerfile: src.dockerfile } : {}) },
@@ -286,7 +288,7 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
     try {
       const source =
         src.type === "git"
-          ? { type: "git", repo, branch, token: token || undefined, rootDir: build.rootDir, dockerfile: build.dockerfile, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir }
+          ? { type: "git", repo, branch, token: token || undefined, github: src.github ?? null, autoDeploy, rootDir: build.rootDir, dockerfile: build.dockerfile, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir }
           : src.type === "image"
             ? { type: "image", image }
             : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir };
@@ -360,12 +362,24 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
         <div className="space-y-4">
           {src.type === "git" && (
             <>
-              <Field label="Repository address" htmlFor="s-repo">
-                <input id="s-repo" className="input font-mono" value={repo} onChange={(e) => setRepo(e.target.value)} required />
-              </Field>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Branch" htmlFor="s-branch">
-                  <input id="s-branch" className="input font-mono" value={branch} onChange={(e) => setBranch(e.target.value)} required />
+              {src.github ? (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="Repository" hint="Picked from GitHub. Create a new app to use another repository.">
+                    <div className="input font-mono text-zinc-300">{src.github.fullName}</div>
+                  </Field>
+                  <Field label="Branch" htmlFor="s-branch">
+                    <BranchSelect id="s-branch" link={src.github} value={branch} onChange={setBranch} />
+                  </Field>
+                </div>
+              ) : (
+                <Field label="Repository address" htmlFor="s-repo">
+                  <input id="s-repo" className="input font-mono" value={repo} onChange={(e) => setRepo(e.target.value)} required />
+                </Field>
+              )}
+              <AutoDeployToggle checked={autoDeploy} onChange={setAutoDeploy} viaGithub={Boolean(src.github)} />
+              <div className={src.github ? "hidden" : "grid gap-4 sm:grid-cols-2"}>
+                <Field label="Branch" htmlFor="s-branch-url">
+                  <input id="s-branch-url" className="input font-mono" value={branch} onChange={(e) => setBranch(e.target.value)} required={!src.github} />
                 </Field>
                 <Field label="Access token" htmlFor="s-token" hint={src.hasToken ? 'A token is saved. Type a new one to replace it, or "-" to remove it.' : "Only for private repositories."}>
                   <input id="s-token" type="password" className="input font-mono" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" placeholder={src.hasToken ? "••••••••" : ""} />

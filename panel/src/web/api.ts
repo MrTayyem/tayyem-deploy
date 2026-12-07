@@ -32,7 +32,7 @@ export type BuildKind = "auto" | "dockerfile" | "node" | "static";
 export type AppStatus = "new" | "building" | "running" | "stopped" | "failed";
 
 export type Source =
-  | { type: "git"; repo: string; branch: string; hasToken: boolean; rootDir: string; dockerfile: string; kind: BuildKind; buildCommand: string; outputDir: string }
+  | { type: "git"; repo: string; branch: string; hasToken: boolean; github: GithubLink | null; autoDeploy?: boolean; rootDir: string; dockerfile: string; kind: BuildKind; buildCommand: string; outputDir: string }
   | { type: "image"; image: string }
   | { type: "upload"; rootDir: string; kind: BuildKind; buildCommand: string; outputDir: string; uploadedAt: string | null; uploadName: string | null };
 
@@ -95,6 +95,27 @@ export interface Settings {
   routerOk: boolean;
   host: { hostname: string; cpus: number; memoryBytes: number; arch: string; os: string; dockerVersion: string; memoryLimitSupport: boolean };
 }
+
+export interface GithubLink {
+  installationId: number;
+  fullName: string;
+}
+
+export interface GithubRepo extends GithubLink {
+  private: boolean;
+  defaultBranch: string;
+  pushedAt: string | null;
+}
+
+export type GithubStatus =
+  | { connected: false }
+  | {
+      connected: true;
+      app: { name: string; slug: string; owner: string; htmlUrl: string };
+      installUrl: string;
+      installations: { id: number; account: string; selection: "all" | "selected" }[];
+      problem: string | null;
+    };
 
 export function timeAgo(iso: string | null | undefined) {
   if (!iso) return "—";

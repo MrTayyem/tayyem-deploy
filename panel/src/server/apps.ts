@@ -8,6 +8,10 @@ export interface GitSource {
   repo: string;
   branch: string;
   tokenEnc: string | null;
+  /** Set when the repo was picked through the connected GitHub App. */
+  github: { installationId: number; fullName: string } | null;
+  /** Deploy by itself when the branch gets a new commit. */
+  autoDeploy: boolean;
   rootDir: string;
   dockerfile: string;
   kind: BuildKind;
@@ -218,6 +222,8 @@ export const sourceInput = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("git"),
     repo: repoUrl,
+    github: z.object({ installationId: z.number().int().positive(), fullName: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }).nullable().optional(),
+    autoDeploy: z.boolean().default(true),
     branch: branchName.default("main"),
     token: z.string().trim().max(500).optional(),
     rootDir: optionalText(200),
@@ -245,7 +251,9 @@ export function toSource(input: z.infer<typeof sourceInput>, previous?: Source):
       type: "git",
       repo: input.repo,
       branch: input.branch,
-      tokenEnc,
+      tokenEnc: input.github ? null : tokenEnc,
+      github: input.github ?? null,
+      autoDeploy: input.autoDeploy,
       rootDir: input.rootDir,
       dockerfile: input.dockerfile,
       kind: input.kind,

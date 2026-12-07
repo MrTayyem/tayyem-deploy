@@ -130,3 +130,26 @@ test("repo addresses, images and branches are validated", () => {
   assert.equal(branchName.safeParse("--upload-pack=x").success, false);
   assert.ok(branchName.safeParse("feature/x-1").success);
 });
+
+test("GitHub webhooks are checked by signature and matched to apps by repo", async () => {
+  const crypto = await import("node:crypto");
+  const { setSetting } = await import("./db.ts");
+  const { verifySignature, repoKey } = await import("./github.ts");
+  const { handlePush } = await import("./autodeploy.ts");
+
+  assert.equal(repoKey("https://github.com/You/App.git"), "you/app");
+  assert.equal(repoKey("you/app"), "you/app");
+
+  const body = Buffer.from('{"zen":"hi"}');
+  assert.equal(verifySignature(body, "sha256=abc"), false, "no app connected yet");
+  setSetting("githubApp", { id: 1, slug: "s", name: "n", htmlUrl: "", owner: "o", pemEnc: encrypt("x"), webhookSecretEnc: encrypt("hook-secret") });
+  const good = `sha256=${crypto.createHmac("sha256", "hook-secret").update(body).digest("hex")}`;
+  assert.equal(verifySignature(body, good), true);
+  assert.equal(verifySignature(Buffer.from('{"zen":"ho"}'), good), false);
+  assert.equal(verifySignature(body, undefined), false);
+
+  // Tags, deleted branches and unknown repositories start nothing.
+  assert.deepEqual(handlePush({ ref: "refs/tags/v1", after: "a".repeat(40), repository: { full_name: "you/app" } }), []);
+  assert.deepEqual(handlePush({ ref: "refs/heads/main", after: "0".repeat(40), deleted: true, repository: { full_name: "you/app" } }), []);
+  assert.deepEqual(handlePush({ ref: "refs/heads/main", after: "a".repeat(40), repository: { full_name: "nobody/else" } }), []);
+});

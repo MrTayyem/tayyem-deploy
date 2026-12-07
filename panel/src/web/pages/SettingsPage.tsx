@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, errorText, type Settings } from "../api";
+import { GithubSection } from "../github";
 import { Alert, Button, Field, PageHeader, Section } from "../ui";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -45,6 +46,7 @@ export function SettingsPage() {
           </Section>
         )}
         <div className="space-y-4">
+          <GithubSection />
           <PasswordForm />
           <TokenForm domain={s?.domain} />
         </div>

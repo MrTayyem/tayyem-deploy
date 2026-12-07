@@ -56,11 +56,38 @@ import {
 import { cloudflareTunnelToken, forgetHostname, getPlatform, normalizeHostname, pointHostname, requirePlatform, syncRouter } from "./platform.ts";
 import { routerReachable } from "./router.ts";
 import { encrypt } from "./secrets.ts";
+import { handlePush, startPoller } from "./autodeploy.ts";
+import {
+  checkManifestState,
+  disconnectGithub,
+  finishManifest,
+  getGithubApp,
+  GithubError,
+  listBranches,
+  listInstallations,
+  listRepos,
+  startManifest,
+  verifySignature,
+} from "./github.ts";
 import { ensureSetupCode, finishSetup, inspectCloudflare, setupCodeValid } from "./setup.ts";
 
 const app = Fastify({ logger: { level: process.env.TDP_LOG_LEVEL ?? "info" }, bodyLimit: 1024 * 1024, disableRequestLogging: true });
 
 await app.register(cookie);
+
+// JSON bodies are kept as bytes too: GitHub's webhook signature is checked against the exact bytes.
+app.removeContentTypeParser("application/json");
+app.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
+  (request as FastifyRequest & { rawBody?: Buffer }).rawBody = body as Buffer;
+  if ((body as Buffer).length === 0) return done(null, undefined);
+  try {
+    done(null, JSON.parse((body as Buffer).toString("utf8")));
+  } catch {
+    const err = new Error("The request body isn't valid JSON.") as Error & { statusCode: number };
+    err.statusCode = 400;
+    done(err, undefined);
+  }
+});
 await app.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 } });
 
 class HttpError extends Error {
@@ -76,7 +103,7 @@ app.setErrorHandler((err, request, reply) => {
     return reply.status(400).send({ error: err.issues[0]?.message ?? "Invalid input." });
   }
   if (err instanceof HttpError) return reply.status(err.status).send({ error: err.message });
-  if (err instanceof CloudflareError) return reply.status(502).send({ error: err.message });
+  if (err instanceof CloudflareError || err instanceof GithubError) return reply.status(502).send({ error: err.message });
   const status = (err as { statusCode?: number }).statusCode;
   if (status && status < 500) return reply.status(status).send({ error: (err as Error).message });
   request.log.error(err);
@@ -105,7 +132,9 @@ async function clientIp(request: FastifyRequest) {
   return request.socket.remoteAddress ?? "unknown";
 }
 
-const OPEN_ROUTES = new Set(["/api/state", "/api/login", "/api/setup/check", "/api/setup/cloudflare", "/api/setup/finish"]);
+const OPEN_ROUTES = new Set(["/api/state", "/api/login", "/api/setup/check", "/api/setup/cloudflare", "/api/setup/finish", "/api/github/callback", "/api/github/webhook"]);
+/** Called by GitHub, not the browser: checked by its signature instead of the header and session. */
+const WEBHOOK_ROUTE = "/api/github/webhook";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -121,11 +150,12 @@ app.addHook("onRequest", async (request, reply) => {
     return reply.redirect(`https://${request.headers.host}${request.url}`, 301);
   }
   if (!request.url.startsWith("/api/")) return;
+  const route = request.url.split("?")[0];
+  if (route === WEBHOOK_ROUTE) return;
   // Every change needs this header; a form on another website can't add it.
   if (request.method !== "GET" && request.headers["x-tdp"] !== "1") {
     return reply.status(403).send({ error: "Missing request header." });
   }
-  const route = request.url.split("?")[0];
   request.user = sessionUser(request);
   if (!OPEN_ROUTES.has(route) && !request.user) return reply.status(401).send({ error: "Please log in." });
 });
@@ -476,6 +506,76 @@ app.post("/api/settings/cloudflare-token", async (request) => {
   return { ok: true };
 });
 
+// ---- GitHub ----------------------------------------------------------------------------------------
+
+app.get("/api/github", async () => {
+  const gh = getGithubApp();
+  if (!gh) return { connected: false };
+  let installations: Awaited<ReturnType<typeof listInstallations>> = [];
+  let problem: string | null = null;
+  try {
+    installations = await listInstallations();
+  } catch (err) {
+    problem = (err as Error).message;
+  }
+  return {
+    connected: true,
+    app: { name: gh.name, slug: gh.slug, owner: gh.owner, htmlUrl: gh.htmlUrl },
+    installUrl: `https://github.com/apps/${gh.slug}/installations/new`,
+    installations,
+    problem,
+  };
+});
+
+/** The browser posts this manifest to GitHub, which creates the app and comes back to /callback. */
+app.post("/api/github/manifest", async (request) => {
+  const p = requirePlatform();
+  if (getGithubApp()) throw new HttpError(400, "GitHub is already connected.");
+  const { org } = z.object({ org: z.string().trim().regex(/^[\w-]{1,39}$/, "That isn't a GitHub organization name.").optional().or(z.literal("")) }).parse(request.body ?? {});
+  const { state, manifest } = startManifest(p.panelHost);
+  const base = org ? `https://github.com/organizations/${org}/settings/apps/new` : "https://github.com/settings/apps/new";
+  return { action: `${base}?state=${state}`, manifest: JSON.stringify(manifest) };
+});
+
+// GitHub sends the browser here after the app is created. The login cookie isn't sent on this
+// redirect from another site, so the one-time state from /manifest is what proves it's ours.
+app.get("/api/github/callback", async (request, reply) => {
+  const q = z.object({ code: z.string().max(100), state: z.string().max(100) }).safeParse(request.query);
+  if (!q.success || !checkManifestState(q.data.state)) return reply.redirect("/settings?github=expired");
+  try {
+    await finishManifest(q.data.code);
+  } catch (err) {
+    request.log.warn(err, "github manifest");
+    return reply.redirect("/settings?github=failed");
+  }
+  return reply.redirect("/settings?github=created");
+});
+
+app.delete("/api/github", async () => {
+  const gh = getGithubApp();
+  disconnectGithub();
+  return { ok: true, htmlUrl: gh?.htmlUrl ?? null };
+});
+
+app.get("/api/github/repos", async () => ({ repos: await listRepos() }));
+
+app.get("/api/github/branches", async (request) => {
+  const q = z.object({ installationId: z.coerce.number().int().positive(), repo: z.string().max(200) }).parse(request.query);
+  return { branches: await listBranches(q.installationId, q.repo) };
+});
+
+app.post(WEBHOOK_ROUTE, async (request, reply) => {
+  const raw = (request as FastifyRequest & { rawBody?: Buffer }).rawBody;
+  if (!raw || !verifySignature(raw, request.headers["x-hub-signature-256"])) return reply.status(401).send({ error: "Bad signature." });
+  const event = request.headers["x-github-event"];
+  if (event === "push") {
+    const started = handlePush(request.body);
+    if (started.length) request.log.info(`GitHub push: started deploys ${started.join(", ")}`);
+    return reply.status(202).send({ deploys: started });
+  }
+  return { ok: true };
+});
+
 // ---- The web app -----------------------------------------------------------------------------------
 
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../dist/web");
@@ -504,6 +604,8 @@ async function bootstrap() {
       await new Promise((r) => setTimeout(r, Math.min(attempt, 5) * 1000));
     }
   }
+
+  startPoller((msg) => app.log.warn(msg));
 
   const p = getPlatform();
   if (p?.mode === "tunnel" && p.tunnelId) {
