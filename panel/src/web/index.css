@@ -1,0 +1,38 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-zinc-950 text-zinc-300 antialiased;
+}
+
+a {
+  @apply text-indigo-300 hover:text-indigo-200;
+}
+
+.input {
+  @apply w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:opacity-60;
+}
+
+.label {
+  @apply mb-1.5 block text-sm font-medium text-zinc-200;
+}
+
+.hint {
+  @apply mt-1.5 text-xs text-zinc-500;
+}
+
+.log {
+  @apply overflow-auto rounded-lg border border-zinc-800 bg-black/60 p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-zinc-300;
+}
+
+:focus-visible {
+  @apply outline-2 outline-offset-2 outline-indigo-400;
+}

@@ -1,0 +1,519 @@
+import dns from "node:dns/promises";
+import fs from "node:fs";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import cookie from "@fastify/cookie";
+import multipart from "@fastify/multipart";
+import fastifyStatic from "@fastify/static";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import { z } from "zod";
+import {
+  appInput,
+  appPatch,
+  deleteAppRow,
+  getApp,
+  getAppEnv,
+  hostnameTaken,
+  insertApp,
+  listApps,
+  publicApp,
+  slugify,
+  toSource,
+  updateApp,
+  type Source,
+} from "./apps.ts";
+import {
+  changePassword,
+  checkLogin,
+  clearLoginFailures,
+  endSession,
+  loginBlocked,
+  recordLoginFailure,
+  sessionUser,
+  startSession,
+  userCount,
+  type User,
+} from "./auth.ts";
+import { CloudflareError, listZones, tunnelStatus } from "./cloudflare.ts";
+import { MAX_UPLOAD_BYTES, NET_APPS, NET_EDGE, NET_PANEL, PORT, ROUTER_CONTAINER, TUNNEL_CONTAINER, UPLOADS_DIR, VERSION } from "./config.ts";
+import { db, setSetting } from "./db.ts";
+import { deployEvents, recreateContainer, rollback, startDeploy, uploadPath, type DeploymentRow } from "./deploy.ts";
+import {
+  appContainers,
+  containerState,
+  containerStats,
+  ensureNetwork,
+  ensureTunnelContainer,
+  followLogs,
+  hostInfo,
+  removeAppImages,
+  removeContainer,
+  restartContainer,
+  startContainer,
+  stopContainer,
+} from "./docker.ts";
+import { cloudflareToken, forgetHostname, getPlatform, normalizeHostname, pointHostname, requirePlatform, syncRouter } from "./platform.ts";
+import { routerReachable } from "./router.ts";
+import { encrypt } from "./secrets.ts";
+import { ensureSetupCode, finishSetup, inspectCloudflare, setupCodeValid } from "./setup.ts";
+
+const app = Fastify({ logger: { level: process.env.TDP_LOG_LEVEL ?? "info" }, bodyLimit: 1024 * 1024, disableRequestLogging: true });
+
+await app.register(cookie);
+await app.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 } });
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+app.setErrorHandler((err, request, reply) => {
+  if (err instanceof z.ZodError) {
+    return reply.status(400).send({ error: err.issues[0]?.message ?? "Invalid input." });
+  }
+  if (err instanceof HttpError) return reply.status(err.status).send({ error: err.message });
+  if (err instanceof CloudflareError) return reply.status(502).send({ error: err.message });
+  const status = (err as { statusCode?: number }).statusCode;
+  if (status && status < 500) return reply.status(status).send({ error: (err as Error).message });
+  request.log.error(err);
+  return reply.status(500).send({ error: err instanceof Error ? err.message : "Something went wrong." });
+});
+
+// ---- Who is asking -----------------------------------------------------------------------------
+
+let routerIp: { value: string | null; at: number } = { value: null, at: 0 };
+async function fromRouter(request: FastifyRequest) {
+  if (Date.now() - routerIp.at > 60_000) {
+    routerIp = { value: await dns.lookup(ROUTER_CONTAINER).then((r) => r.address, () => null), at: Date.now() };
+  }
+  const remote = request.socket.remoteAddress?.replace(/^::ffff:/, "");
+  return routerIp.value !== null && remote === routerIp.value;
+}
+
+/** The visitor's real IP: from Cloudflare or the router when the request came through them, else the socket. */
+async function clientIp(request: FastifyRequest) {
+  if (await fromRouter(request)) {
+    const cf = request.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && getPlatform()?.mode === "tunnel") return cf;
+    const xff = request.headers["x-forwarded-for"];
+    if (typeof xff === "string") return xff.split(",")[0].trim();
+  }
+  return request.socket.remoteAddress ?? "unknown";
+}
+
+const OPEN_ROUTES = new Set(["/api/state", "/api/login", "/api/setup/check", "/api/setup/cloudflare", "/api/setup/finish"]);
+
+declare module "fastify" {
+  interface FastifyRequest {
+    user: User | null;
+  }
+}
+app.decorateRequest("user", null);
+
+app.addHook("onRequest", async (request, reply) => {
+  // Through the tunnel, Cloudflare tells us the visitor used http: send them to https.
+  const visitor = request.headers["cf-visitor"];
+  if (typeof visitor === "string" && visitor.includes('"http"') && (await fromRouter(request))) {
+    return reply.redirect(`https://${request.headers.host}${request.url}`, 301);
+  }
+  if (!request.url.startsWith("/api/")) return;
+  // Every change needs this header; a form on another website can't add it.
+  if (request.method !== "GET" && request.headers["x-tdp"] !== "1") {
+    return reply.status(403).send({ error: "Missing request header." });
+  }
+  const route = request.url.split("?")[0];
+  request.user = sessionUser(request);
+  if (!OPEN_ROUTES.has(route) && !request.user) return reply.status(401).send({ error: "Please log in." });
+});
+
+app.addHook("onSend", async (_request, reply) => {
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("X-Frame-Options", "DENY");
+  reply.header("Referrer-Policy", "same-origin");
+});
+
+const idParam = (request: FastifyRequest) => {
+  const id = Number((request.params as { id: string }).id);
+  if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, "Invalid id.");
+  return id;
+};
+
+const findApp = (request: FastifyRequest) => {
+  const a = getApp(idParam(request));
+  if (!a) throw new HttpError(404, "App not found.");
+  return a;
+};
+
+// ---- State, login, setup -----------------------------------------------------------------------
+
+app.get("/api/state", async (request) => {
+  const p = getPlatform();
+  return {
+    setupDone: userCount() > 0,
+    user: request.user ? { username: request.user.username } : null,
+    version: VERSION,
+    panelHost: p?.panelHost ?? null,
+    domain: p?.zoneName ?? null,
+  };
+});
+
+app.post("/api/login", async (request, reply) => {
+  const body = z.object({ username: z.string().max(100), password: z.string().max(300) }).parse(request.body);
+  const ip = await clientIp(request);
+  const keys = [`ip:${ip}`, `user:${body.username.toLowerCase()}`];
+  if (loginBlocked(keys)) throw new HttpError(429, "Too many failed attempts. Wait 15 minutes and try again.");
+  const user = await checkLogin(body.username.trim(), body.password);
+  if (!user) {
+    recordLoginFailure(keys);
+    request.log.warn({ ip, username: body.username }, "failed login");
+    throw new HttpError(401, "Wrong username or password.");
+  }
+  clearLoginFailures(keys);
+  startSession(reply, user.id, await fromRouter(request));
+  return { username: user.username };
+});
+
+app.post("/api/logout", async (request, reply) => {
+  endSession(request, reply);
+  return { ok: true };
+});
+
+async function guardSetup(request: FastifyRequest, code: unknown) {
+  const ip = await clientIp(request);
+  const keys = [`setup:${ip}`];
+  if (loginBlocked(keys)) throw new HttpError(429, "Too many wrong codes. Wait 15 minutes.");
+  if (!setupCodeValid(code)) {
+    recordLoginFailure(keys);
+    throw new HttpError(403, userCount() > 0 ? "Setup is already finished." : "That setup code is wrong.");
+  }
+}
+
+app.post("/api/setup/check", async (request) => {
+  const { code } = z.object({ code: z.string().max(20) }).parse(request.body);
+  await guardSetup(request, code);
+  return { ok: true };
+});
+
+app.post("/api/setup/cloudflare", async (request) => {
+  const body = z.object({ code: z.string().max(20), token: z.string().trim().min(20).max(200) }).parse(request.body);
+  await guardSetup(request, body.code);
+  return inspectCloudflare(body.token);
+});
+
+app.post("/api/setup/finish", async (request, reply) => {
+  const body = z
+    .object({
+      code: z.string().max(20),
+      username: z.string().max(40),
+      password: z.string().max(200),
+      token: z.string().trim().min(20).max(200),
+      zoneId: z.string().max(64),
+      mode: z.enum(["tunnel", "public"]),
+      panelHost: z.string().max(253),
+      email: z.string().trim().max(200).optional().nullable(),
+    })
+    .parse(request.body);
+  await guardSetup(request, body.code);
+  const { user, platform } = await finishSetup(body, (msg) => request.log.info(msg));
+  startSession(reply, user.id, await fromRouter(request));
+  return { ok: true, panelUrl: `https://${platform.panelHost}` };
+});
+
+// ---- Apps ----------------------------------------------------------------------------------------
+
+function lastDeploys() {
+  const rows = db
+    .prepare(
+      `SELECT d.app_id, d.id, d.status, d.started_at, d.finished_at, d.commit_sha FROM deployments d
+       JOIN (SELECT app_id, MAX(id) AS id FROM deployments GROUP BY app_id) m ON m.id = d.id`,
+    )
+    .all() as { app_id: number; id: number; status: string; started_at: string; finished_at: string | null; commit_sha: string | null }[];
+  return new Map(rows.map((r) => [r.app_id, r]));
+}
+
+app.get("/api/apps", async () => {
+  const last = lastDeploys();
+  return listApps().map((a) => ({ ...publicApp(a), lastDeploy: last.get(a.id) ?? null }));
+});
+
+app.get("/api/apps/:id", async (request) => {
+  const a = findApp(request);
+  const live = a.container ? await containerState(a.container) : null;
+  return { ...publicApp(a), env: getAppEnv(a.id), live, lastDeploy: lastDeploys().get(a.id) ?? null };
+});
+
+app.post("/api/apps", async (request) => {
+  const p = requirePlatform();
+  const input = appInput.parse(request.body);
+  const hostname = input.hostname ? normalizeHostname(input.hostname, p.zoneName) : null;
+  if (hostname && (hostname === p.panelHost || hostnameTaken(hostname))) throw new HttpError(409, `${hostname} is already in use.`);
+
+  const slug = slugify(input.name);
+  const source = toSource(input.source);
+  const id = insertApp({ slug, name: input.name, source, hostname, port: input.port ?? null, env: input.env, memoryMb: input.memoryMb });
+  if (hostname) {
+    try {
+      updateApp(id, { dnsRecordId: await pointHostname(p, hostname) });
+    } catch (err) {
+      deleteAppRow(id);
+      throw err;
+    }
+  }
+  const deploymentId = source.type === "upload" ? null : startDeploy(id, "created");
+  return { id, deploymentId };
+});
+
+app.patch("/api/apps/:id", async (request) => {
+  const p = requirePlatform();
+  const a = findApp(request);
+  const input = appPatch.parse(request.body);
+  let source: Source | undefined;
+  if (input.source) {
+    if (input.source.type !== a.source.type) throw new HttpError(400, "The source type can't be changed. Create a new app instead.");
+    source = toSource(input.source, a.source);
+  }
+
+  let hostname = a.hostname;
+  let dnsRecordId = a.dnsRecordId;
+  if (input.hostname !== undefined) {
+    const next = input.hostname ? normalizeHostname(input.hostname, p.zoneName) : null;
+    if (next !== a.hostname) {
+      if (next && (next === p.panelHost || hostnameTaken(next, a.id))) throw new HttpError(409, `${next} is already in use.`);
+      const newRecord = next ? await pointHostname(p, next) : null;
+      await forgetHostname(p, a.dnsRecordId);
+      hostname = next;
+      dnsRecordId = newRecord;
+    }
+  }
+
+  updateApp(a.id, { name: input.name, source, hostname, dnsRecordId, port: input.port, env: input.env, memoryMb: input.memoryMb });
+  await syncRouter();
+
+  const runtimeChanged = input.env !== undefined || (input.memoryMb !== undefined && input.memoryMb !== a.memoryMb) || (input.port !== undefined && input.port !== a.port);
+  let restarted = false;
+  if (runtimeChanged && a.status === "running" && a.container) {
+    await recreateContainer(getApp(a.id)!);
+    restarted = true;
+  }
+  return { ok: true, restarted, needsDeploy: Boolean(source) };
+});
+
+app.delete("/api/apps/:id", async (request) => {
+  const p = requirePlatform();
+  const a = findApp(request);
+  for (const c of await appContainers(a.slug)) await removeContainer(c.Names[0].replace(/^\//, ""));
+  await removeAppImages(a.slug);
+  await forgetHostname(p, a.dnsRecordId).catch((err) => request.log.warn(err, "DNS record not removed"));
+  fs.rmSync(uploadPath(a.slug), { force: true });
+  deleteAppRow(a.id);
+  await syncRouter();
+  return { ok: true };
+});
+
+app.post("/api/apps/:id/deploy", async (request) => {
+  const a = findApp(request);
+  return { deploymentId: startDeploy(a.id, "manual") };
+});
+
+app.post("/api/apps/:id/rollback", async (request) => {
+  const a = findApp(request);
+  const { deploymentId } = z.object({ deploymentId: z.number().int() }).parse(request.body);
+  return { deploymentId: await rollback(a.id, deploymentId) };
+});
+
+app.post("/api/apps/:id/:action", async (request) => {
+  const a = findApp(request);
+  const action = (request.params as { action: string }).action;
+  if (!a.container) throw new HttpError(409, "The app hasn't been deployed yet.");
+  if (action === "restart") {
+    await restartContainer(a.container);
+    updateApp(a.id, { status: "running" });
+  } else if (action === "stop") {
+    await stopContainer(a.container);
+    updateApp(a.id, { status: "stopped" });
+  } else if (action === "start") {
+    await startContainer(a.container);
+    updateApp(a.id, { status: "running" });
+  } else {
+    throw new HttpError(404, "Unknown action.");
+  }
+  await syncRouter();
+  return { ok: true };
+});
+
+app.post("/api/apps/:id/upload", async (request) => {
+  const a = findApp(request);
+  if (a.source.type !== "upload") throw new HttpError(400, "This app isn't deployed from uploads.");
+  const file = await request.file();
+  if (!file) throw new HttpError(400, "Choose a zip file.");
+  if (!/\.zip$/i.test(file.filename)) throw new HttpError(400, "Upload a .zip file.");
+  const tmp = path.join(UPLOADS_DIR, `${a.slug}.${Date.now()}.part`);
+  try {
+    await pipeline(file.file, fs.createWriteStream(tmp, { mode: 0o600 }));
+    if (file.file.truncated) throw new HttpError(413, `The file is larger than ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB.`);
+    fs.renameSync(tmp, uploadPath(a.slug));
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  updateApp(a.id, { source: { ...a.source, uploadedAt: new Date().toISOString(), uploadName: file.filename.slice(0, 200) } });
+  return { deploymentId: startDeploy(a.id, "upload") };
+});
+
+app.get("/api/apps/:id/stats", async (request) => {
+  const a = findApp(request);
+  return a.container ? ((await containerStats(a.container)) ?? {}) : {};
+});
+
+app.get("/api/apps/:id/deployments", async (request) => {
+  const a = findApp(request);
+  return db
+    .prepare("SELECT id, status, trigger, image, commit_sha, started_at, finished_at FROM deployments WHERE app_id = ? ORDER BY id DESC LIMIT 50")
+    .all(a.id);
+});
+
+app.get("/api/deployments/:id", async (request) => {
+  const row = db.prepare("SELECT * FROM deployments WHERE id = ?").get(idParam(request)) as DeploymentRow | undefined;
+  if (!row) throw new HttpError(404, "Deploy not found.");
+  return row;
+});
+
+// ---- Live streams (server-sent events) -----------------------------------------------------------
+
+function openStream(request: FastifyRequest, reply: FastifyReply) {
+  reply.hijack();
+  const res = reply.raw;
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const ping = setInterval(() => res.write(": ping\n\n"), 20_000);
+  const closed = new Promise<void>((resolve) => request.raw.on("close", resolve));
+  closed.then(() => clearInterval(ping));
+  return { send, end: () => res.end(), closed };
+}
+
+app.get("/api/deployments/:id/stream", async (request, reply) => {
+  const id = idParam(request);
+  const row = db.prepare("SELECT status, log FROM deployments WHERE id = ?").get(id) as { status: string; log: string } | undefined;
+  if (!row) throw new HttpError(404, "Deploy not found.");
+  const s = openStream(request, reply);
+  s.send("log", row.log);
+  s.send("status", row.status);
+  if (row.status === "success" || row.status === "failed") return s.end();
+  const onLog = (text: string) => s.send("log", text);
+  const onStatus = (status: string) => {
+    s.send("status", status);
+    if (status === "success" || status === "failed") s.end();
+  };
+  deployEvents.on(`log:${id}`, onLog);
+  deployEvents.on(`status:${id}`, onStatus);
+  await s.closed;
+  deployEvents.off(`log:${id}`, onLog);
+  deployEvents.off(`status:${id}`, onStatus);
+});
+
+app.get("/api/apps/:id/logs/stream", async (request, reply) => {
+  const a = findApp(request);
+  if (!a.container) throw new HttpError(409, "The app hasn't been deployed yet.");
+  const logs = await followLogs(a.container, 300);
+  const s = openStream(request, reply);
+  let buffer = "";
+  logs.stream.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString("utf8");
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    if (lines.length) s.send("lines", lines);
+  });
+  logs.stream.on("end", () => {
+    s.send("end", null);
+    s.end();
+  });
+  await s.closed;
+  logs.stop();
+});
+
+// ---- Settings --------------------------------------------------------------------------------------
+
+app.get("/api/settings", async () => {
+  const p = requirePlatform();
+  const [host, router, tunnelContainer] = await Promise.all([hostInfo(), routerReachable(), containerState(TUNNEL_CONTAINER)]);
+  const tunnel = p.mode === "tunnel" && p.tunnelId ? await tunnelStatus(cloudflareToken(), p.accountId, p.tunnelId) : null;
+  return {
+    version: VERSION,
+    mode: p.mode,
+    domain: p.zoneName,
+    panelHost: p.panelHost,
+    publicIp: p.publicIp,
+    email: p.email,
+    tunnel: p.mode === "tunnel" ? { status: tunnel, connectorRunning: Boolean(tunnelContainer?.running) } : null,
+    routerOk: router,
+    host,
+  };
+});
+
+app.post("/api/settings/password", async (request, reply) => {
+  const body = z.object({ current: z.string().max(300), next: z.string().max(300) }).parse(request.body);
+  const problem = await changePassword(request.user!.id, body.current, body.next);
+  if (problem) throw new HttpError(400, problem);
+  startSession(reply, request.user!.id, await fromRouter(request));
+  return { ok: true };
+});
+
+app.post("/api/settings/cloudflare-token", async (request) => {
+  const p = requirePlatform();
+  const { token } = z.object({ token: z.string().trim().min(20).max(200) }).parse(request.body);
+  const zones = await listZones(token);
+  if (!zones.some((z) => z.id === p.zoneId)) throw new HttpError(400, `The new token can't manage ${p.zoneName}.`);
+  setSetting("cloudflareToken", encrypt(token));
+  return { ok: true };
+});
+
+// ---- The web app -----------------------------------------------------------------------------------
+
+const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../dist/web");
+if (fs.existsSync(webRoot)) {
+  await app.register(fastifyStatic, { root: webRoot, wildcard: false, index: ["index.html"], maxAge: "1h" });
+}
+app.setNotFoundHandler((request, reply) => {
+  if (request.url.startsWith("/api/") || !fs.existsSync(webRoot)) return reply.status(404).send({ error: "Not found." });
+  return reply.header("Cache-Control", "no-cache").sendFile("index.html");
+});
+
+// ---- Start ---------------------------------------------------------------------------------------
+
+async function bootstrap() {
+  for (const net of [NET_APPS, NET_PANEL, NET_EDGE]) await ensureNetwork(net).catch((err) => app.log.warn(err, `network ${net}`));
+  const code = ensureSetupCode();
+  if (code) app.log.info(`Setup code: ${code}  (open this panel in a browser to finish setup)`);
+
+  // The router may still be starting; keep trying until it takes the configuration.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await syncRouter();
+      break;
+    } catch (err) {
+      if (attempt === 1 || attempt % 10 === 0) app.log.warn(`Router not ready yet: ${(err as Error).message}`);
+      await new Promise((r) => setTimeout(r, Math.min(attempt, 5) * 1000));
+    }
+  }
+
+  const p = getPlatform();
+  if (p?.mode === "tunnel" && p.tunnelId) {
+    const st = await containerState(TUNNEL_CONTAINER);
+    if (!st?.running) {
+      app.log.info("Starting the tunnel connector");
+      const { tunnelToken } = await import("./cloudflare.ts");
+      await ensureTunnelContainer(await tunnelToken(cloudflareToken(), p.accountId, p.tunnelId)).catch((err) => app.log.error(err, "tunnel"));
+    }
+  }
+}
+
+await app.listen({ host: "0.0.0.0", port: PORT });
+bootstrap().catch((err) => app.log.error(err, "startup"));

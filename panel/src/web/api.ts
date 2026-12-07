@@ -1,0 +1,112 @@
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function api<T>(path: string, init: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method: init.method ?? (init.body || init.form ? "POST" : "GET"),
+    credentials: "same-origin",
+    headers: {
+      "X-TDP": "1",
+      ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: init.form ?? (init.body !== undefined ? JSON.stringify(init.body) : undefined),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/login")) window.dispatchEvent(new Event("tdp:logged-out"));
+    throw new ApiError(res.status, (data as { error?: string }).error ?? `Request failed (${res.status}).`);
+  }
+  return data as T;
+}
+
+export const errorText = (err: unknown) => (err instanceof Error ? err.message : "Something went wrong.");
+
+// ---- Types shared with the server ----------------------------------------------------------------
+
+export type BuildKind = "auto" | "dockerfile" | "node" | "static";
+export type AppStatus = "new" | "building" | "running" | "stopped" | "failed";
+
+export type Source =
+  | { type: "git"; repo: string; branch: string; hasToken: boolean; rootDir: string; dockerfile: string; kind: BuildKind; buildCommand: string; outputDir: string }
+  | { type: "image"; image: string }
+  | { type: "upload"; rootDir: string; kind: BuildKind; buildCommand: string; outputDir: string; uploadedAt: string | null; uploadName: string | null };
+
+export interface DeploySummary {
+  id: number;
+  status: "queued" | "building" | "success" | "failed";
+  started_at: string;
+  finished_at: string | null;
+  commit_sha: string | null;
+}
+
+export interface App {
+  id: number;
+  slug: string;
+  name: string;
+  source: Source;
+  hostname: string | null;
+  url: string | null;
+  port: number | null;
+  memoryMb: number;
+  status: AppStatus;
+  container: string | null;
+  image: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastDeploy: DeploySummary | null;
+}
+
+export interface AppDetail extends App {
+  env: Record<string, string>;
+  live: { running: boolean; status: string; exitCode: number; restarting: boolean } | null;
+}
+
+export interface Deployment {
+  id: number;
+  status: DeploySummary["status"];
+  trigger: string;
+  image: string | null;
+  commit_sha: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface State {
+  setupDone: boolean;
+  user: { username: string } | null;
+  version: string;
+  panelHost: string | null;
+  domain: string | null;
+}
+
+export interface Settings {
+  version: string;
+  mode: "tunnel" | "public";
+  domain: string;
+  panelHost: string;
+  publicIp: string | null;
+  email: string | null;
+  tunnel: { status: string | null; connectorRunning: boolean } | null;
+  routerOk: boolean;
+  host: { hostname: string; cpus: number; memoryBytes: number; arch: string; os: string; dockerVersion: string; memoryLimitSupport: boolean };
+}
+
+export function timeAgo(iso: string | null | undefined) {
+  if (!iso) return "—";
+  const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+export function duration(start: string, end: string | null) {
+  if (!end) return "";
+  const s = Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+}
