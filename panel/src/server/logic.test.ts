@@ -153,3 +153,50 @@ test("GitHub webhooks are checked by signature and matched to apps by repo", asy
   assert.deepEqual(handlePush({ ref: "refs/heads/main", after: "0".repeat(40), deleted: true, repository: { full_name: "you/app" } }), []);
   assert.deepEqual(handlePush({ ref: "refs/heads/main", after: "a".repeat(40), repository: { full_name: "nobody/else" } }), []);
 });
+
+// ---- Nginx mode, build limits -----------------------------------------------------------------------
+
+const { desiredFile, writeDesired, readStatus } = await import("./nginx.ts");
+const { builderOptions } = await import("./deploy.ts");
+
+test("nginx: desired list is sorted, lower-cased and de-duplicated, keeping the panel flag", () => {
+  const text = desiredFile("me@example.com", [
+    { host: "Blog.example.com", panel: false },
+    { host: "deploy.example.com", panel: true },
+    { host: "blog.example.com", panel: false },
+  ]);
+  const d = JSON.parse(text);
+  assert.deepEqual(d, {
+    version: 1,
+    email: "me@example.com",
+    domains: [
+      { host: "blog.example.com", panel: false },
+      { host: "deploy.example.com", panel: true },
+    ],
+  });
+});
+
+test("nginx: desired.json is only rewritten when it changes", () => {
+  assert.equal(writeDesired(null, [{ host: "a.example.com", panel: true }]), true);
+  assert.equal(writeDesired(null, [{ host: "a.example.com", panel: true }]), false);
+  assert.equal(writeDesired(null, [{ host: "a.example.com", panel: true }, { host: "b.example.com", panel: false }]), true);
+  assert.equal(readStatus(), null);
+});
+
+test("router: nginx mode serves plain HTTP and trusts the proxy's forwarded headers", () => {
+  const cfg = buildConfig({ mode: "nginx", panelHost: "deploy.example.com", apps: [{ hostname: "a.example.com", upstream: "tdp-app-a-1:3000" }] }) as any;
+  const main = cfg.apps.http.servers.main;
+  assert.deepEqual(main.listen, [":80"]);
+  assert.equal(main.automatic_https.disable, true);
+  assert.deepEqual(main.trusted_proxies, { source: "static", ranges: ["private_ranges"] });
+  assert.equal(cfg.apps.tls, undefined);
+});
+
+test("builds: the builder gets memory and CPU limits", () => {
+  assert.deepEqual(builderOptions(1.5, 2048), [
+    "--driver-opt", "memory=2048m",
+    "--driver-opt", "memory-swap=2048m",
+    "--driver-opt", "cpu-period=100000",
+    "--driver-opt", "cpu-quota=150000",
+  ]);
+});

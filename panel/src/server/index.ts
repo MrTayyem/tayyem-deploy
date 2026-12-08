@@ -70,6 +70,7 @@ import {
   verifySignature,
 } from "./github.ts";
 import { ensureSetupCode, finishSetup, inspectCloudflare, setupCodeValid } from "./setup.ts";
+import { readStatus } from "./nginx.ts";
 
 const app = Fastify({ logger: { level: process.env.TDP_LOG_LEVEL ?? "info" }, bodyLimit: 1024 * 1024, disableRequestLogging: true });
 
@@ -243,7 +244,7 @@ app.post("/api/setup/finish", async (request, reply) => {
       token: z.string().trim().min(20).max(200),
       tunnelToken: z.string().trim().max(200).optional().nullable(),
       zoneId: z.string().max(64),
-      mode: z.enum(["tunnel", "public"]),
+      mode: z.enum(["tunnel", "public", "nginx"]),
       panelHost: z.string().max(253),
       email: z.string().trim().max(200).optional().nullable(),
     })
@@ -484,6 +485,7 @@ app.get("/api/settings", async () => {
     publicIp: p.publicIp,
     email: p.email,
     tunnel: p.mode === "tunnel" ? { status: tunnel, connectorRunning: Boolean(tunnelContainer?.running) } : null,
+    nginx: p.mode === "nginx" ? readStatus() : null,
     routerOk: router,
     host,
   };

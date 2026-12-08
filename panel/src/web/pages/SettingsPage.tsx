@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { api, errorText, type Settings } from "../api";
+import { api, errorText, type NginxStatus, type Settings } from "../api";
 import { GithubSection } from "../github";
 import { Alert, Button, Field, PageHeader, Section } from "../ui";
 
@@ -32,7 +32,9 @@ export function SettingsPage() {
             <dl>
               <Row label="Panel">{s.panelHost}</Row>
               <Row label="Domain">{s.domain}</Row>
-              <Row label="Visitors arrive">{s.mode === "tunnel" ? "through a Cloudflare tunnel" : `directly at ${s.publicIp}`}</Row>
+              <Row label="Visitors arrive">
+                {s.mode === "tunnel" ? "through a Cloudflare tunnel" : s.mode === "nginx" ? `through this server's Nginx at ${s.publicIp}` : `directly at ${s.publicIp}`}
+              </Row>
               {s.tunnel && <Row label="Tunnel">{ok(s.tunnel.status === "healthy" && s.tunnel.connectorRunning, "connected", s.tunnel.connectorRunning ? `connector running, Cloudflare says ${s.tunnel.status}` : "connector not running")}</Row>}
               <Row label="Router">{ok(s.routerOk, "working", "not answering")}</Row>
               <Row label="Machine">
@@ -46,6 +48,7 @@ export function SettingsPage() {
           </Section>
         )}
         <div className="space-y-4">
+          {s?.mode === "nginx" && <NginxSection status={s.nginx} />}
           <GithubSection />
           <PasswordForm />
           <TokenForm domain={s?.domain} />
@@ -124,6 +127,39 @@ function TokenForm({ domain }: { domain?: string }) {
           Save new token
         </Button>
       </form>
+    </Section>
+  );
+}
+
+const STATE_TEXT = { active: "HTTPS ready", pending: "getting a certificate", error: "problem" } as const;
+const STATE_TONE = { active: "text-emerald-300", pending: "text-amber-300", error: "text-red-300" } as const;
+
+function NginxSection({ status }: { status: NginxStatus | null }) {
+  const domains = Object.entries(status?.domains ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return (
+    <Section title="Nginx sites">
+      {!status ? (
+        <p className="text-sm text-zinc-400">Waiting for the helper on the server. If this stays, run: sudo tdp nginx</p>
+      ) : (
+        <>
+          {!status.ok && status.error && <Alert>{status.error}</Alert>}
+          <dl>
+            {domains.map(([host, d]) => (
+              <Row key={host} label={host}>
+                <span className={STATE_TONE[d.state]} title={d.message}>
+                  {STATE_TEXT[d.state]}
+                  {d.state === "active" && d.certExpires ? ` · renews before ${new Date(d.certExpires).toLocaleDateString()}` : ""}
+                </span>
+                {d.state !== "active" && d.message && <span className="block text-xs text-zinc-500">{d.message}</span>}
+              </Row>
+            ))}
+          </dl>
+          <p className="mt-3 text-xs text-zinc-500">
+            Each address gets its own file in /etc/nginx/tayyem-deploy and a Let's Encrypt certificate. Nginx is only reloaded after its configuration test passes. Updated{" "}
+            {new Date(status.updatedAt).toLocaleString()}.
+          </p>
+        </>
+      )}
     </Section>
   );
 }

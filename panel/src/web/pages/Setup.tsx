@@ -2,11 +2,15 @@ import { useState, type FormEvent } from "react";
 import { api, errorText } from "../api";
 import { Alert, Button, Card, Field, Logo, cx } from "../ui";
 
+type Mode = "tunnel" | "public" | "nginx";
+
 interface Inspect {
   zones: { id: string; name: string; account: string }[];
   publicIp: string | null;
   hostIp: string | null;
-  suggestedMode: "tunnel" | "public";
+  hasPublicIp: boolean;
+  modes: Mode[];
+  suggestedMode: Mode;
 }
 
 const STEPS = ["Setup code", "Cloudflare", "Domain & login", "Confirm"];
@@ -19,7 +23,7 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
   const [separate, setSeparate] = useState(false);
   const [info, setInfo] = useState<Inspect | null>(null);
   const [zoneId, setZoneId] = useState("");
-  const [mode, setMode] = useState<"tunnel" | "public">("tunnel");
+  const [mode, setMode] = useState<Mode>("tunnel");
   const [panelHost, setPanelHost] = useState("deploy");
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("admin");
@@ -133,9 +137,12 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
                   {(
                     [
                       ["tunnel", "Through a Cloudflare tunnel", "For home servers and anything behind a router. No ports to open, your IP stays hidden."],
-                      ["public", "Directly, by its IP address", `For servers with a public IP and ports 80 and 443 open${info.publicIp ? ` (${info.publicIp})` : ""}.`],
+                      ["public", "Directly, by its IP address", `For servers with a public or static IP and ports 80 and 443 open${info.publicIp ? ` (${info.publicIp})` : ""}. HTTPS certificates are automatic.`],
+                      ["nginx", "Through this server's Nginx", `Nginx already runs here. Tayyem Deploy adds one Nginx site and certificate per address, and never touches your other sites${info.publicIp ? ` (${info.publicIp})` : ""}.`],
                     ] as const
-                  ).map(([value, title, text]) => (
+                  )
+                    .filter(([value]) => info.modes.includes(value))
+                    .map(([value, title, text]) => (
                     <label key={value} className={cx("cursor-pointer rounded-lg border p-3 text-sm", mode === value ? "border-indigo-500 bg-indigo-500/10" : "border-zinc-700 hover:border-zinc-600")}>
                       <input type="radio" name="mode" value={value} checked={mode === value} onChange={() => setMode(value)} className="sr-only" />
                       <span className="block font-medium text-zinc-100">
@@ -152,7 +159,11 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
                 <input id="panelHost" className="input" value={panelHost} onChange={(e) => setPanelHost(e.target.value)} required />
               </Field>
 
-              {mode === "public" && (
+              {info.modes.length === 1 && info.modes[0] === "tunnel" && info.hasPublicIp && (
+                <Alert tone="warn">This server has a public IP, but it was installed for a tunnel. To serve visitors directly, run the installer again with TDP_MODE=public (or TDP_MODE=nginx if Nginx runs here).</Alert>
+              )}
+
+              {mode !== "tunnel" && (
                 <Field label="Email for HTTPS certificates (optional)" htmlFor="email" hint="Let's Encrypt writes to it only if a certificate is about to expire.">
                   <input id="email" type="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} />
                 </Field>
@@ -181,6 +192,8 @@ export function Setup({ onDone }: { onDone: (panelUrl: string) => void }) {
               <ul className="list-disc space-y-1.5 pl-5 text-zinc-400">
                 {mode === "tunnel" ? (
                   <li>create a Cloudflare tunnel for this server and start it</li>
+                ) : mode === "nginx" ? (
+                  <li>point new addresses at {info?.publicIp}, and add an Nginx site with an HTTPS certificate for each one</li>
                 ) : (
                   <li>point new addresses at {info?.publicIp} and get HTTPS certificates automatically</li>
                 )}

@@ -11,10 +11,11 @@ import {
   tunnelExists,
   tunnelToken,
 } from "./cloudflare.ts";
-import { ROUTER_CONTAINER, SETUP_CODE_FILE } from "./config.ts";
+import { ROUTER_CONTAINER, ROUTER_MODE, SETUP_CODE_FILE } from "./config.ts";
 import { getSetting, setSetting } from "./db.ts";
 import { ensureTunnelContainer } from "./docker.ts";
 import { normalizeHostname, pointHostname, syncRouter, type Platform } from "./platform.ts";
+import type { Mode } from "./router.ts";
 import { encrypt } from "./secrets.ts";
 
 // First start: the panel writes a one-time setup code to a file only root on the server can read,
@@ -61,8 +62,20 @@ export async function inspectCloudflare(token: string) {
     zones: zones.map((z) => ({ id: z.id, name: z.name, account: z.accountName })),
     publicIp: ip,
     hostIp,
-    suggestedMode: hasPublicIp ? ("public" as const) : ("tunnel" as const),
+    hasPublicIp,
+    modes: availableModes(),
+    suggestedMode: ROUTER_MODE,
   };
+}
+
+/**
+ * What this install can do depends on how the installer connected the router: a tunnel always
+ * works; "public" and "nginx" also need visitors to reach this machine on ports 80 and 443.
+ */
+export function availableModes(): Mode[] {
+  if (ROUTER_MODE === "public") return ["public", "tunnel"];
+  if (ROUTER_MODE === "nginx") return ["nginx", "tunnel"];
+  return ["tunnel"];
 }
 
 export interface FinishInput {
@@ -72,13 +85,20 @@ export interface FinishInput {
   /** Optional separate token with Account → Cloudflare Tunnel → Edit. */
   tunnelToken?: string | null;
   zoneId: string;
-  mode: "tunnel" | "public";
+  mode: Mode;
   panelHost: string;
   email?: string | null;
 }
 
 export async function finishSetup(input: FinishInput, log: (msg: string) => void): Promise<{ user: User; platform: Platform }> {
   if (userCount() > 0) throw new Error("Setup is already finished.");
+  if (!availableModes().includes(input.mode)) {
+    throw new Error(
+      input.mode === "tunnel"
+        ? "This server can't use a tunnel."
+        : "This server wasn't installed for direct visitors. Run the installer again with TDP_MODE=public (or TDP_MODE=nginx if Nginx already runs here).",
+    );
+  }
   const username = input.username.trim();
   if (!/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new Error("The username can use letters, numbers, dots, dashes and _ (3 to 40 characters).");
   const problem = passwordProblem(input.password, username);

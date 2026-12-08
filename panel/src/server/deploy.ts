@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { getApp, getAppEnv, updateApp, type AppRecord } from "./apps.ts";
-import { BUILDS_DIR, MAX_LOG_BYTES, UPLOADS_DIR } from "./config.ts";
+import { BUILD_MEMORY_MB, BUILDS_DIR, DATA_DIR, MAX_LOG_BYTES, UPLOADS_DIR } from "./config.ts";
 import { db, now } from "./db.ts";
 import {
   appContainerName,
@@ -13,6 +13,7 @@ import {
   imageExists,
   pruneAppImages,
   pullImage,
+  appCpuLimit,
   removeContainer,
   runApp,
   tailLogs,
@@ -95,6 +96,45 @@ function run(cmd: string, args: string[], opts: { cwd?: string; env?: NodeJS.Pro
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// Builds run in a separate BuildKit container with its own memory and CPU limits, so building a
+// big app can't slow down everything else on the server. Its state lives in the data folder so the
+// panel finds it again after a restart.
+export const BUILDER = "tdp-builder";
+const BUILDX_ENV = { DOCKER_CONFIG: path.join(DATA_DIR, "docker") };
+let builderReady: Promise<boolean> | null = null;
+
+export function builderOptions(cpus: number, memoryMb: number): string[] {
+  const opts = [`memory=${memoryMb}m`, `memory-swap=${memoryMb}m`, "cpu-period=100000", `cpu-quota=${Math.round(cpus * 100000)}`];
+  return opts.flatMap((o) => ["--driver-opt", o]);
+}
+
+/** True when the limited builder is available; false falls back to Docker's normal build. */
+function ensureBuilder(log: (s: string) => void): Promise<boolean> {
+  builderReady ??= (async () => {
+    const quiet = () => {};
+    try {
+      await run("docker", ["buildx", "inspect", BUILDER], { env: BUILDX_ENV, log: quiet });
+      return true;
+    } catch {
+      // not created yet
+    }
+    try {
+      const cpus = await appCpuLimit();
+      await run("docker", ["buildx", "create", "--name", BUILDER, "--driver", "docker-container", ...builderOptions(cpus, BUILD_MEMORY_MB)], { env: BUILDX_ENV, log: quiet });
+      log(`  Builds are limited to ${cpus} CPU and ${BUILD_MEMORY_MB} MB of memory.`);
+      return true;
+    } catch (err) {
+      log(`  Couldn't create the limited builder (${err instanceof Error ? err.message : err}); using Docker's normal build.`);
+      return false;
+    }
+  })();
+  const ready = builderReady;
+  ready.then((ok) => {
+    if (!ok) builderReady = null; // try again next time
+  });
+  return ready;
+}
+
 async function runDeploy(id: number, appId: number) {
   const log = (text: string) => appendLog(id, text.endsWith("\n") ? text : `${text}\n`);
   const raw = (text: string) => appendLog(id, text);
@@ -166,10 +206,15 @@ async function runDeploy(id: number, appId: number) {
 
       image = `${appImageRepo(app.slug)}:${id}`;
       log(`\n▶ Building the image`);
-      await run("docker", ["build", "--progress=plain", "--pull", "-t", image, "-f", path.join(ctx, recipe.dockerfile), ctx], {
-        env: { DOCKER_BUILDKIT: "1" },
-        log: raw,
-      });
+      const dockerfile = path.join(ctx, recipe.dockerfile);
+      if (await ensureBuilder(log)) {
+        await run("docker", ["buildx", "build", "--builder", BUILDER, "--progress=plain", "--pull", "--load", "-t", image, "-f", dockerfile, ctx], {
+          env: BUILDX_ENV,
+          log: raw,
+        });
+      } else {
+        await run("docker", ["build", "--progress=plain", "--pull", "-t", image, "-f", dockerfile, ctx], { env: { DOCKER_BUILDKIT: "1" }, log: raw });
+      }
     }
 
     // Start the new version next to the old one, switch traffic, then remove the old one.

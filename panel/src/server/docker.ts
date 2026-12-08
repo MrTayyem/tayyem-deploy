@@ -5,6 +5,7 @@ import {
   APP_IMAGE_REPO,
   DOCKER_SOCKET,
   KEEP_IMAGES,
+  MAX_CPUS,
   NET_APPS,
   NET_EDGE,
   TUNNEL_CONTAINER,
@@ -59,8 +60,19 @@ export interface RunOptions {
   port: number;
 }
 
-/** Starts an app container: its own memory cap, no extra privileges, only on the apps network. */
+let cpuLimit: number | null = null;
+/** CPUs one app (or one build) may use: TDP_MAX_CPUS, or half of the machine, at least 1. */
+export async function appCpuLimit(): Promise<number> {
+  if (cpuLimit === null) {
+    const total = ((await docker.info()) as { NCPU: number }).NCPU || 1;
+    cpuLimit = MAX_CPUS > 0 ? Math.min(MAX_CPUS, total) : Math.max(1, Math.floor(total / 2));
+  }
+  return cpuLimit;
+}
+
+/** Starts an app container: its own memory and CPU cap, no extra privileges, only on the apps network. */
 export async function runApp(o: RunOptions) {
+  const cpus = await appCpuLimit();
   const container = await docker.createContainer({
     name: o.name,
     Image: o.image,
@@ -69,6 +81,7 @@ export async function runApp(o: RunOptions) {
     HostConfig: {
       Memory: o.memoryMb * 1024 * 1024,
       MemorySwap: o.memoryMb * 1024 * 1024,
+      NanoCpus: Math.round(cpus * 1e9),
       PidsLimit: 512,
       RestartPolicy: { Name: "unless-stopped" },
       NetworkMode: NET_APPS,

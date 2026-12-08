@@ -4,7 +4,7 @@ import { CADDY_SOCKET, PANEL_CONTAINER, PORT } from "./config.ts";
 // The router is Caddy. The panel rebuilds its whole configuration from the database and loads it
 // in one call, so the router always matches what the panel shows: no files to edit by hand.
 
-export type Mode = "tunnel" | "public";
+export type Mode = "tunnel" | "public" | "nginx";
 
 export interface RouteTarget {
   hostname: string;
@@ -44,12 +44,19 @@ export function buildConfig(state: RouterState) {
     handle: [{ handler: "static_response", status_code: 404, headers: { "Content-Type": ["text/html; charset=utf-8"] }, body: NOT_DEPLOYED }],
   });
 
-  // Home servers sit behind the Cloudflare tunnel, which does HTTPS; the router only speaks plain
-  // HTTP to it. Servers with a public IP get certificates from Let's Encrypt automatically.
+  // Servers with a public IP: the router gets certificates from Let's Encrypt itself. Behind the
+  // Cloudflare tunnel or the server's own Nginx, HTTPS is done in front of it and the router only
+  // speaks plain HTTP. Nginx passes the visitor's address in X-Forwarded-For, so trust it from
+  // private addresses (Nginx reaches the router through Docker's bridge).
   const server =
     state.mode === "public"
       ? { listen: [":443"], routes }
-      : { listen: [":80"], routes, automatic_https: { disable: true } };
+      : {
+          listen: [":80"],
+          routes,
+          automatic_https: { disable: true },
+          ...(state.mode === "nginx" ? { trusted_proxies: { source: "static", ranges: ["private_ranges"] } } : {}),
+        };
 
   return {
     admin: { listen: `unix/${CADDY_SOCKET}` },

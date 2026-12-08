@@ -84,14 +84,22 @@ export interface State {
   domain: string | null;
 }
 
+export interface NginxStatus {
+  updatedAt: string;
+  ok: boolean;
+  error?: string;
+  domains: Record<string, { state: "active" | "pending" | "error"; message?: string; certExpires?: string }>;
+}
+
 export interface Settings {
   version: string;
-  mode: "tunnel" | "public";
+  mode: "tunnel" | "public" | "nginx";
   domain: string;
   panelHost: string;
   publicIp: string | null;
   email: string | null;
   tunnel: { status: string | null; connectorRunning: boolean } | null;
+  nginx: NginxStatus | null;
   routerOk: boolean;
   host: { hostname: string; cpus: number; memoryBytes: number; arch: string; os: string; dockerVersion: string; memoryLimitSupport: boolean };
 }

@@ -13,6 +13,7 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/src/server ./src/server
+COPY host/ ./host/
 RUN rm -f src/server/*.test.ts
 ARG VERSION=0.1.0
 ENV NODE_ENV=production TDP_DATA_DIR=/data TDP_VERSION=${VERSION}

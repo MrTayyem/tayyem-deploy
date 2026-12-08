@@ -31,6 +31,19 @@ export const SETUP_CODE_FILE = path.join(DATA_DIR, "setup-code");
 export const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 export const BUILDS_DIR = path.join(DATA_DIR, "builds");
 
+/**
+ * How the installer wired the router to the outside, so setup only offers what works here:
+ * "public" (the router owns ports 80 and 443), "nginx" (an Nginx already on the server owns them and
+ * forwards to the router on localhost) or "tunnel" (no ports at all).
+ */
+export const ROUTER_MODE = (["public", "nginx", "tunnel"] as const).find((m) => m === process.env.TDP_ROUTER_MODE) ?? "tunnel";
+/** In Nginx mode: the panel writes the wanted domains here, and a helper on the server applies them. */
+export const NGINX_DIR = path.join(DATA_DIR, "nginx");
+
+/** Limits for builds and apps, so they can't slow down whatever else runs on the server. */
+export const BUILD_MEMORY_MB = Number(process.env.TDP_BUILD_MEMORY_MB ?? 2048);
+export const MAX_CPUS = Number(process.env.TDP_MAX_CPUS ?? 0); // 0 = half of the machine's CPUs
+
 export const SESSION_DAYS = 7;
 export const MAX_UPLOAD_BYTES = 300 * 1024 * 1024;
 export const MAX_LOG_BYTES = 1024 * 1024;
