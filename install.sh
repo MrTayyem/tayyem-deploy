@@ -221,7 +221,7 @@ setup_nginx() {
       fail "Install certbot first, then run this again."
     fi
   fi
-  install -d -m 0755 /usr/local/lib/tayyem-deploy /etc/nginx/tayyem-deploy "$DATA_DIR/acme"
+  install -d -m 0755 /usr/local/lib/tayyem-deploy /etc/nginx/tayyem-deploy /var/www/tayyem-deploy-acme
   # The helper ships inside the panel image, so updates bring a matching helper.
   docker run --rm --entrypoint cat "$TDP_IMAGE" /app/host/nginx-sync.py >/usr/local/lib/tayyem-deploy/nginx-sync.new \
     || fail "Couldn't copy the Nginx helper out of $TDP_IMAGE."
@@ -314,7 +314,7 @@ case "${1:-help}" in
     if [ -f /etc/nginx/conf.d/tayyem-deploy.conf ]; then
       systemctl disable --now tdp-nginx-sync.path tdp-nginx-sync.timer >/dev/null 2>&1 || true
       rm -f /etc/systemd/system/tdp-nginx-sync.* && systemctl daemon-reload
-      rm -f /etc/nginx/conf.d/tayyem-deploy.conf && rm -rf /etc/nginx/tayyem-deploy
+      rm -f /etc/nginx/conf.d/tayyem-deploy.conf && rm -rf /etc/nginx/tayyem-deploy /var/www/tayyem-deploy-acme
       nginx -t >/dev/null 2>&1 && systemctl reload nginx
       for c in /etc/letsencrypt/live/tdp-*; do [ -d "$c" ] && certbot delete --cert-name "$(basename "$c")" --non-interactive >/dev/null 2>&1; done
       echo "Tayyem Deploy's Nginx sites and certificates were removed; your other Nginx sites are untouched."
@@ -361,7 +361,11 @@ if [ -n "$CODE" ]; then
   echo
   info "You'll need a Cloudflare API token for your domain."
 else
-  info "Setup was already done. Open your panel's address, or http://$HOST_IP:$TDP_PANEL_PORT on this network."
+  if [ "$PANEL_BIND" = 127.0.0.1 ]; then
+    info "Setup was already done. Open your panel's address."
+  else
+    info "Setup was already done. Open your panel's address, or http://$HOST_IP:$TDP_PANEL_PORT on this network."
+  fi
 fi
 if [ "$NEEDS_REBOOT" = 1 ]; then
   echo

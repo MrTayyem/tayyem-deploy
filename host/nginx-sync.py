@@ -24,7 +24,9 @@ DATA = "/var/lib/tayyem-deploy"
 DESIRED = f"{DATA}/panel/nginx/desired.json"
 STATUS = f"{DATA}/panel/nginx/status.json"
 STATE = f"{DATA}/nginx-state.json"
-ACME = f"{DATA}/acme"
+# Outside DATA on purpose: Nginx's workers (www-data) must be able to read the challenge files,
+# and DATA is readable by root only.
+ACME = "/var/www/tayyem-deploy-acme"
 SITES = "/etc/nginx/tayyem-deploy"
 ENV_FILE = "/opt/tayyem-deploy/install.env"
 LOCK = "/run/tdp-nginx-sync.lock"
@@ -213,8 +215,9 @@ def get_certificate(host, email):
     res = run(args, timeout=300)
     if res.returncode == 0:
         return None
-    text = (res.stderr or res.stdout).strip().splitlines()
-    detail = next((l.strip() for l in text if "Detail:" in l or "Type:" in l), text[-1].strip() if text else "certbot failed")
+    text = (res.stdout + "\n" + res.stderr).strip().splitlines()
+    detail = next((l.split("Detail:", 1)[1].strip() for l in text if "Detail:" in l), None)
+    detail = detail or next((l.strip() for l in text if "Type:" in l), None) or "see /var/log/letsencrypt/letsencrypt.log"
     return f"Let's Encrypt couldn't issue the certificate ({detail}). Check that the address points at this server; it's tried again in 30 minutes."
 
 
@@ -227,7 +230,8 @@ def remove_old_certificates(wanted):
 
 
 def main():
-    os.makedirs(ACME, exist_ok=True)
+    os.makedirs(ACME, mode=0o755, exist_ok=True)
+    os.chmod(ACME, 0o755)
     lock = open(LOCK, "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
 
