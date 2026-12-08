@@ -188,7 +188,9 @@ test("router: nginx mode serves plain HTTP and trusts the proxy's forwarded head
   const main = cfg.apps.http.servers.main;
   assert.deepEqual(main.listen, [":80"]);
   assert.equal(main.automatic_https.disable, true);
-  assert.deepEqual(main.trusted_proxies, { source: "static", ranges: ["private_ranges"] });
+  assert.equal(main.trusted_proxies.source, "static");
+  assert.ok(main.trusted_proxies.ranges.includes("172.16.0.0/12"));
+  assert.ok(main.trusted_proxies.ranges.every((r: string) => r.includes("/")));
   assert.equal(cfg.apps.tls, undefined);
 });
 

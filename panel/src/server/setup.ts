@@ -158,9 +158,11 @@ export async function finishSetup(input: FinishInput, log: (msg: string) => void
   log(`Pointing ${panelHost} at this server`);
   platform.panelRecordId = await pointHostname(platform, panelHost);
   setSetting("platform", platform);
+  // The router has to accept the configuration before the login exists: if it fails, setup can
+  // simply be run again with the same code.
+  await syncRouter();
 
   const user = await createUser(username, input.password);
-  await syncRouter();
   fs.rmSync(SETUP_CODE_FILE, { force: true });
   return { user, platform };
 }

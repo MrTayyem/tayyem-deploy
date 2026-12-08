@@ -24,6 +24,9 @@ const NOT_DEPLOYED = `<!doctype html><meta charset="utf-8"><title>Nothing here y
 main{text-align:center}h1{font-size:20px;color:#fafafa}</style>
 <main><h1>Nothing is deployed at this address</h1><p>Served by Tayyem Deploy.</p></main>`;
 
+/** Caddy's JSON config needs the ranges spelled out ("private_ranges" only exists in Caddyfiles). */
+const PRIVATE_RANGES = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"];
+
 export function buildConfig(state: RouterState) {
   const routes: unknown[] = [];
   if (state.panelHost) {
@@ -55,7 +58,7 @@ export function buildConfig(state: RouterState) {
           listen: [":80"],
           routes,
           automatic_https: { disable: true },
-          ...(state.mode === "nginx" ? { trusted_proxies: { source: "static", ranges: ["private_ranges"] } } : {}),
+          ...(state.mode === "nginx" ? { trusted_proxies: { source: "static", ranges: PRIVATE_RANGES } } : {}),
         };
 
   return {
