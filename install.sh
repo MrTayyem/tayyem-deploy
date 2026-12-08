@@ -73,7 +73,9 @@ fi
 
 # ---- How this machine is reached ---------------------------------------------------------------------
 HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
-PUBLIC_IP="$(curl -fsS --max-time 8 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true)"
+# Ask over IPv4 on purpose: on servers that also have IPv6 the answer would otherwise be the IPv6
+# address, which never matches HOST_IP.
+PUBLIC_IP="$(curl -4 -fsS --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true)"
 HAS_PUBLIC_IP=0
 [ -n "$HOST_IP" ] && [ "$HOST_IP" = "$PUBLIC_IP" ] && HAS_PUBLIC_IP=1
 
@@ -115,9 +117,15 @@ case "$TDP_MODE" in
   *) fail "TDP_MODE must be public, nginx or tunnel." ;;
 esac
 
-# Servers on the internet keep the setup port private (reach it through an SSH tunnel); home
-# servers allow it from the local network for setup.
-if [ "$HAS_PUBLIC_IP" = 1 ]; then PANEL_BIND="127.0.0.1"; else PANEL_BIND="0.0.0.0"; fi
+# The setup port is only opened to the network on machines with a private address (a home or office
+# network). Everywhere else it stays on this machine; reach it through an SSH tunnel.
+is_private_ip() {
+  case "$1" in
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if [ "$HAS_PUBLIC_IP" = 0 ] && is_private_ip "$HOST_IP"; then PANEL_BIND="0.0.0.0"; else PANEL_BIND="127.0.0.1"; fi
 ss -ltnH "( sport = :$TDP_PANEL_PORT )" 2>/dev/null | grep -q . && ! docker ps --format '{{.Names}}' | grep -qx tdp-panel \
   && fail "Port $TDP_PANEL_PORT is in use. Pick another with TDP_PANEL_PORT=..."
 case "$TDP_MODE" in

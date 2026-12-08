@@ -53,12 +53,15 @@ export async function listZones(token: string): Promise<Zone[]> {
   return zones.map((z) => ({ id: z.id, name: z.name, accountId: z.account.id, accountName: z.account.name }));
 }
 
-/** The IP address this server reaches the internet from. */
+/**
+ * The IPv4 address this server reaches the internet from. Asked at 1.1.1.1 so the answer is always
+ * IPv4: DNS A records need it, and on servers with IPv6 the hostname would answer over IPv6.
+ */
 export async function publicIp(): Promise<string | null> {
   try {
-    const res = await fetch("https://cloudflare.com/cdn-cgi/trace", { signal: AbortSignal.timeout(8000) });
+    const res = await fetch("https://1.1.1.1/cdn-cgi/trace", { signal: AbortSignal.timeout(8000) });
     const ip = /^ip=(.+)$/m.exec(await res.text())?.[1]?.trim();
-    return ip ?? null;
+    return ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) ? ip : null;
   } catch {
     return null;
   }
