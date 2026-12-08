@@ -65,3 +65,7 @@ npm test          # unit tests
 npm run typecheck
 npm run build     # web UI into dist/web
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Security reports: see [SECURITY.md](SECURITY.md).
