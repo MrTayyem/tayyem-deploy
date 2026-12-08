@@ -1,6 +1,6 @@
 {
   "name": "tayyem-deploy-panel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Tayyem Deploy: the panel (web UI + API) that builds and runs apps, and handles domains and HTTPS.",

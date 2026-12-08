@@ -3,7 +3,7 @@ import path from "node:path";
 /** Everything the panel keeps (database, secret key, uploads, build folders). A host folder in production. */
 export const DATA_DIR = process.env.TDP_DATA_DIR ?? "/data";
 export const PORT = Number(process.env.TDP_PORT ?? 3000);
-export const VERSION = process.env.TDP_VERSION ?? "0.1.0";
+export const VERSION = process.env.TDP_VERSION ?? "0.2.0";
 
 /** The router (Caddy) is controlled through a Unix socket shared only with the panel, never over the network. */
 export const CADDY_SOCKET = process.env.TDP_CADDY_SOCKET ?? "/run/tdp/caddy-admin.sock";

@@ -1,6 +1,6 @@
 # Tayyem Deploy
 
-Deploy apps to your own Linux server from a web page: from a GitHub repository, a Docker image or a
+Deploy apps to your own Linux server from a web page (guide: https://services.tayyem.dev/deploy): from a GitHub repository, a Docker image or a
 zip. Tayyem Deploy builds the app, runs it in its own container with a memory limit, creates the
 Cloudflare DNS record, and handles HTTPS. No nginx files to write.
 
