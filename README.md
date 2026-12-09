@@ -4,6 +4,18 @@ Deploy apps to your own Linux server from a web page (guide: https://services.ta
 zip. Tayyem Deploy builds the app, runs it in its own container with a memory limit, creates the
 Cloudflare DNS record, and handles HTTPS. No nginx files to write.
 
+- **Builds by itself:** a Dockerfile; Java (Spring Boot and others, Maven or Gradle, Java 8 to 25);
+  Node.js; front-ends (Vite, React, Angular, ...); plain websites.
+- **Databases:** MySQL, PostgreSQL and Redis in one click, with their data in a Docker volume,
+  daily backups (download and restore), and import from a `.sql` / `.sql.gz` dump. Linking one to an
+  app adds `SPRING_DATASOURCE_*`, `DATABASE_URL` and `DB_*` (or `REDIS_*`) to its environment.
+- **Configuration:** environment variables (paste or upload a `.env`, mark some for the build too),
+  config files written into the container (like `/app/config/application.properties`), and saved
+  folders that survive deploys (uploads and the like).
+- **Addresses:** a main address plus more per app, on any domain of your Cloudflare account, or on a
+  domain whose DNS is elsewhere (the panel shows the record to add and checks it). Extra addresses
+  can show the app or redirect to the main one.
+
 The installer picks how visitors reach the server (override with `TDP_MODE=...`):
 
 | Mode | When | How |
@@ -39,6 +51,22 @@ On the server: `sudo tdp status | logs | setup-code | restart | update | nginx |
   under Settings → Nginx sites.
 - `tdp uninstall` removes the include, the sites and the `tdp-*` certificates, and leaves every
   other site alone.
+
+### Java and Spring Boot
+
+A project with `pom.xml` or `build.gradle(.kts)` (and no Dockerfile) is built with its own `mvnw` /
+`gradlew` when it has one, tests skipped, with the dependency cache kept between builds. The Java
+version comes from the build file (`<java.version>`, toolchain, `sourceCompatibility`) or the app's
+settings. The jar runs on an Eclipse Temurin JRE with `-Dserver.port=$PORT` and
+`-XX:MaxRAMPercentage=75`, so give Java apps 512 MB to 1 GB. Set `JAVA_OPTS` to change JVM options
+and `SPRING_PROFILES_ACTIVE` to pick a profile.
+
+### Databases
+
+Each database is a container (`tdp-db-<name>`) on the apps network, never published to the internet.
+Optionally it gets a port on the server's `127.0.0.1`, for a database tool through `ssh -L`. Backups
+are gzipped `mysqldump` / `pg_dump` files in `/var/lib/tayyem-deploy/panel/backups/`, made daily
+(the newest 10 kept) and before every restore.
 
 ## How it's built
 

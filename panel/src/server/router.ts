@@ -10,6 +10,10 @@ export interface RouteTarget {
   hostname: string;
   /** host:port on the apps network */
   upstream: string;
+  /** More addresses that show the same app. */
+  aliases?: string[];
+  /** Addresses that send visitors to the main one (like www → the bare domain). */
+  redirects?: string[];
 }
 
 export interface RouterState {
@@ -37,8 +41,15 @@ export function buildConfig(state: RouterState) {
     });
   }
   for (const app of state.apps) {
+    if (app.redirects?.length) {
+      routes.push({
+        match: [{ host: app.redirects }],
+        handle: [{ handler: "static_response", status_code: 308, headers: { Location: [`https://${app.hostname}{http.request.uri}`] } }],
+        terminal: true,
+      });
+    }
     routes.push({
-      match: [{ host: [app.hostname] }],
+      match: [{ host: [app.hostname, ...(app.aliases ?? [])] }],
       handle: [{ handler: "reverse_proxy", upstreams: [{ dial: app.upstream }] }],
       terminal: true,
     });

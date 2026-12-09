@@ -4,6 +4,7 @@ import "./index.css";
 import { api, errorText, type State } from "./api";
 import { AppDetail } from "./pages/AppDetail";
 import { AppsList } from "./pages/AppsList";
+import { DatabasePage, DatabasesList } from "./pages/Databases";
 import { Login } from "./pages/Login";
 import { NewApp } from "./pages/NewApp";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -14,11 +15,14 @@ import { Alert, Button, Card, Logo, cx } from "./ui";
 function Shell({ state, onLogout }: { state: State; onLogout: () => void }) {
   const path = usePath();
   const appMatch = /^\/apps\/(\d+)$/.exec(path);
+  const dbMatch = /^\/databases\/(\d+)$/.exec(path);
 
   let page;
   if (path === "/" || path === "/apps") page = <AppsList />;
   else if (path === "/apps/new") page = <NewApp />;
   else if (appMatch) page = <AppDetail id={Number(appMatch[1])} key={appMatch[1]} />;
+  else if (path === "/databases") page = <DatabasesList />;
+  else if (dbMatch) page = <DatabasePage id={Number(dbMatch[1])} key={dbMatch[1]} />;
   else if (path === "/settings") page = <SettingsPage />;
   else
     page = (
@@ -32,6 +36,7 @@ function Shell({ state, onLogout }: { state: State; onLogout: () => void }) {
 
   const nav = [
     ["/", "Apps", path === "/" || path.startsWith("/apps")],
+    ["/databases", "Databases", path.startsWith("/databases")],
     ["/settings", "Settings", path === "/settings"],
   ] as const;
 

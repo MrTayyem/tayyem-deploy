@@ -16,6 +16,7 @@ const { extractZip } = await import("./unzip.ts");
 const { encrypt, decrypt } = await import("./secrets.ts");
 const { hashPassword, verifyPassword, passwordProblem } = await import("./auth.ts");
 const { repoUrl, imageRef, branchName } = await import("./apps.ts");
+const dockerMod = await import("./docker.ts");
 
 function project(files: Record<string, string>) {
   const dir = fs.mkdtempSync(path.join(tmp, "p-"));
@@ -201,4 +202,130 @@ test("builds: the builder gets memory and CPU limits", () => {
     "--driver-opt", "cpu-period=100000",
     "--driver-opt", "cpu-quota=150000",
   ]);
+});
+
+// ---- 0.3: Java, databases, files, domains --------------------------------------------------------
+
+test("java: a Maven project with the wrapper builds with ./mvnw on the version from pom.xml", () => {
+  const dir = project({ "pom.xml": "<project><properties><java.version>17</java.version></properties></project>", mvnw: "#!/bin/sh" });
+  const r = prepareRecipe(dir, { kind: "auto" });
+  assert.equal(r.runtime, "java");
+  assert.equal(r.port, 8080);
+  const df = fs.readFileSync(path.join(dir, r.dockerfile), "utf8");
+  assert.match(df, /^FROM eclipse-temurin:17-jdk AS build/m);
+  assert.match(df, /\.\/mvnw -B -DskipTests package/);
+  assert.match(df, /--mount=type=cache,target=\/root\/\.m2/);
+  assert.match(df, /^FROM eclipse-temurin:17-jre$/m);
+  assert.match(df, /-Dserver\.port=\$PORT/);
+});
+
+test("java: Gradle without a wrapper uses the gradle image; versions round up to an LTS", async () => {
+  const { roundJava, detectJavaVersion } = await import("./recipes.ts");
+  const dir = project({ "build.gradle.kts": "java { toolchain { languageVersion = JavaLanguageVersion.of(23) } }" });
+  assert.equal(detectJavaVersion(dir), 25);
+  const r = prepareRecipe(dir, { kind: "auto" });
+  const df = fs.readFileSync(path.join(dir, r.dockerfile), "utf8");
+  assert.match(df, /^FROM gradle:jdk25 AS build/m);
+  assert.match(df, /gradle --no-daemon build -x test/);
+  assert.equal(roundJava(1), 8);
+  assert.equal(roundJava(11), 11);
+  assert.equal(roundJava(99), 25);
+  assert.equal(detectJavaVersion(project({ "pom.xml": "<project/>" })), 21);
+  assert.equal(detectJavaVersion(project({ "build.gradle": "sourceCompatibility = '1.8'" })), 8);
+  assert.equal(detectJavaVersion(project({ "build.gradle": "sourceCompatibility = JavaVersion.VERSION_11" })), 11);
+});
+
+test("java: a chosen version wins, and a Dockerfile still wins over everything", () => {
+  const dir = project({ "pom.xml": "<java.version>17</java.version>" });
+  const df = fs.readFileSync(path.join(dir, prepareRecipe(dir, { kind: "java", javaVersion: "21" }).dockerfile), "utf8");
+  assert.match(df, /maven:3-eclipse-temurin-21/);
+  assert.equal(prepareRecipe(project({ "pom.xml": "<x/>", Dockerfile: "FROM x\nEXPOSE 9000" }), { kind: "auto" }).port, 9000);
+  assert.throws(() => prepareRecipe(project({ "index.html": "x" }), { kind: "java" }), /no pom\.xml or build\.gradle/);
+});
+
+test("build variables are declared in generated Dockerfiles", () => {
+  const dir = project({ "package.json": JSON.stringify({ scripts: { build: "vite build" }, devDependencies: { vite: "^7" } }) });
+  const df = fs.readFileSync(path.join(dir, prepareRecipe(dir, { kind: "auto", buildArgs: ["VITE_API_URL", "bad name"] }).dockerfile), "utf8");
+  assert.match(df, /^ARG VITE_API_URL$/m);
+  assert.doesNotMatch(df, /bad name/);
+});
+
+test("files: the tar archive is readable by tar, with folders and long paths", () => {
+  const { tarFiles } = dockerMod;
+  const long = `/app/${"deep/".repeat(25)}application.properties`;
+  const tar = tarFiles([
+    { path: "/app/config/application.properties", content: "server.port=8080\n" },
+    { path: long, content: "x" },
+  ]);
+  const file = path.join(tmp, "t.tar");
+  fs.writeFileSync(file, tar);
+  const listed = execFileSync("tar", ["-tf", file], { encoding: "utf8" });
+  assert.match(listed, /^app\/config\/application\.properties$/m);
+  assert.ok(listed.includes(long.slice(1)));
+  const out = fs.mkdtempSync(path.join(tmp, "x-"));
+  execFileSync("tar", ["-xf", file, "-C", out]);
+  assert.equal(fs.readFileSync(path.join(out, "app/config/application.properties"), "utf8"), "server.port=8080\n");
+});
+
+test("files and folders: container paths are checked", async () => {
+  const { filesSchema, volumesSchema } = await import("./apps.ts");
+  assert.ok(filesSchema.safeParse([{ path: "/app/config/application.yml", content: "a: 1" }]).success);
+  for (const bad of ["app/x", "/app/../etc/passwd", "/proc/x", "/etc/hosts", "/a b"]) assert.equal(filesSchema.safeParse([{ path: bad, content: "" }]).success, false, bad);
+  assert.equal(filesSchema.safeParse([{ path: "/a", content: "" }, { path: "/a", content: "" }]).success, false);
+  assert.deepEqual(volumesSchema.parse(["/app/uploads", "/app/uploads"]), ["/app/uploads"]);
+  assert.equal(volumesSchema.safeParse(["/"]).success, false);
+});
+
+test("domains: the longest matching Cloudflare zone is picked", async () => {
+  const { pickZone } = await import("./platform.ts");
+  const zones = [{ name: "example.com" }, { name: "shop.example.com" }, { name: "other.org" }];
+  assert.equal(pickZone("a.shop.example.com", zones)?.name, "shop.example.com");
+  assert.equal(pickZone("example.com", zones)?.name, "example.com");
+  assert.equal(pickZone("www.other.org", zones)?.name, "other.org");
+  assert.equal(pickZone("notexample.com", zones), null);
+  assert.equal(pickZone("elsewhere.net", zones), null);
+});
+
+test("router: extra addresses show the app, redirect addresses send to the main one", () => {
+  const cfg = buildConfig({
+    mode: "public",
+    panelHost: "deploy.example.com",
+    apps: [{ hostname: "example.com", upstream: "tdp-app-site-1:80", aliases: ["shop.other.org"], redirects: ["www.example.com"] }],
+  }) as { apps: { http: { servers: { main: { routes: { match?: { host: string[] }[]; handle: Record<string, unknown>[] }[] } } } } };
+  const routes = cfg.apps.http.servers.main.routes;
+  const redirect = routes.find((r) => r.match?.[0].host.includes("www.example.com"))!;
+  assert.equal(redirect.handle[0].status_code, 308);
+  assert.deepEqual((redirect.handle[0].headers as Record<string, string[]>).Location, ["https://example.com{http.request.uri}"]);
+  const proxy = routes.find((r) => r.match?.[0].host.includes("example.com"))!;
+  assert.deepEqual(proxy.match![0].host, ["example.com", "shop.other.org"]);
+});
+
+test("databases: connection settings for Spring Boot and others", async () => {
+  const { db } = await import("./db.ts");
+  const { encryptJson } = await import("./secrets.ts");
+  const { connection, getDatabase, setAppDatabases, linkedEnv } = await import("./databases.ts");
+  const t = new Date().toISOString();
+  const mk = (slug: string, engine: string) =>
+    Number(
+      db
+        .prepare(`INSERT INTO databases (slug, name, engine, version, db_name, username, secrets, memory_mb, status, created_at, updated_at) VALUES (?, ?, ?, '1', 'shop', 'shop', ?, 256, 'running', ?, ?)`)
+        .run(slug, slug, engine, encryptJson({ password: "pw123", rootPassword: "root123" }), t, t).lastInsertRowid,
+    );
+  const my = mk("shop-db", "mysql");
+  const pg = mk("pg-db", "postgres");
+  const rd = mk("cache", "redis");
+  const c = connection(getDatabase(my)!);
+  assert.equal(c.env.SPRING_DATASOURCE_URL, "jdbc:mysql://tdp-db-shop-db:3306/shop");
+  assert.equal(c.env.DATABASE_URL, "mysql://shop:pw123@tdp-db-shop-db:3306/shop");
+  assert.equal(connection(getDatabase(pg)!).env.SPRING_DATASOURCE_URL, "jdbc:postgresql://tdp-db-pg-db:5432/shop");
+  assert.equal(connection(getDatabase(rd)!).env.SPRING_DATA_REDIS_HOST, "tdp-db-cache");
+
+  const appId = Number(
+    db.prepare(`INSERT INTO apps (slug, name, source, env, memory_mb, status, created_at, updated_at) VALUES ('a', 'a', '{}', ?, 512, 'new', ?, ?)`).run(encryptJson({}), t, t).lastInsertRowid,
+  );
+  assert.throws(() => setAppDatabases(appId, [my, pg]), /one MySQL or PostgreSQL/);
+  setAppDatabases(appId, [my, rd]);
+  const env = linkedEnv(appId);
+  assert.equal(env.SPRING_DATASOURCE_USERNAME, "shop");
+  assert.equal(env.REDIS_HOST, "tdp-db-cache");
 });

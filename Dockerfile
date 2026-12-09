@@ -22,7 +22,7 @@ COPY --from=build /app/dist ./dist
 COPY --from=build /app/src/server ./src/server
 COPY host/ ./host/
 RUN rm -f src/server/*.test.ts
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 ENV NODE_ENV=production TDP_DATA_DIR=/data TDP_VERSION=${VERSION}
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD wget -qO- http://127.0.0.1:3000/api/state >/dev/null || exit 1

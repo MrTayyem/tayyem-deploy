@@ -1,4 +1,5 @@
-import { PassThrough, type Readable } from "node:stream";
+import crypto from "node:crypto";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import Docker from "dockerode";
 import {
   APP_CONTAINER_PREFIX,
@@ -58,6 +59,89 @@ export interface RunOptions {
   memoryMb: number;
   slug: string;
   port: number;
+  /** Written into the container before it starts. */
+  files?: { path: string; content: string }[];
+  /** Folders kept in a Docker volume, so their files survive deploys. */
+  volumes?: string[];
+}
+
+/** One Docker volume per app folder; the name stays the same for the same app and path. */
+export const appVolumeName = (slug: string, folder: string) =>
+  `tdp-vol-${slug}-${crypto.createHash("sha256").update(folder).digest("hex").slice(0, 10)}`;
+
+export async function ensureVolume(name: string, labels: Record<string, string>) {
+  try {
+    await docker.getVolume(name).inspect();
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+    await docker.createVolume({ Name: name, Labels: { "tdp.managed": "1", ...labels } });
+  }
+}
+
+export async function removeVolume(name: string) {
+  try {
+    await docker.getVolume(name).remove();
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+  }
+}
+
+/** Every volume made for an app's folders. */
+export async function appVolumes(slug: string): Promise<string[]> {
+  const res = await docker.listVolumes({ filters: { label: [`tdp.app=${slug}`] } });
+  return (res.Volumes ?? []).map((v) => v.Name);
+}
+
+/** A minimal tar archive (ustar), enough for Docker's "copy files into a container". */
+export function tarFiles(files: { path: string; content: string }[]): Buffer {
+  const blocks: Buffer[] = [];
+  const header = (name: string, size: number, type: "0" | "5", mode: number) => {
+    const h = Buffer.alloc(512, 0);
+    const nameBytes = Buffer.from(name, "utf8");
+    if (nameBytes.length > 100) {
+      // Long paths: the first folders go in the 155-byte prefix field.
+      const trimmed = name.replace(/\/$/, "");
+      let cut = -1;
+      for (let i = trimmed.indexOf("/"); i !== -1; i = trimmed.indexOf("/", i + 1)) {
+        if (Buffer.byteLength(trimmed.slice(0, i)) <= 155 && Buffer.byteLength(name.slice(i + 1)) <= 100) {
+          cut = i;
+          break;
+        }
+      }
+      if (cut === -1) throw new Error(`The path ${name} is too long.`);
+      const prefix = name.slice(0, cut);
+      const rest = name.slice(cut + 1);
+      h.write(rest, 0, "utf8");
+      h.write(prefix, 345, "utf8");
+    } else {
+      h.write(name, 0, "utf8");
+    }
+    h.write(mode.toString(8).padStart(7, "0"), 100, "ascii");
+    h.write("0000000", 108, "ascii"); // uid
+    h.write("0000000", 116, "ascii"); // gid
+    h.write(size.toString(8).padStart(11, "0"), 124, "ascii");
+    h.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0"), 136, "ascii");
+    h.write("        ", 148, "ascii"); // checksum placeholder
+    h.write(type, 156, "ascii");
+    h.write("ustar\0", 257, "binary");
+    h.write("00", 263, "ascii");
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
+    return h;
+  };
+  const dirs = new Set<string>();
+  for (const f of files) {
+    const parts = f.path.replace(/^\/+/, "").split("/");
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+  }
+  for (const d of [...dirs].sort()) blocks.push(header(`${d}/`, 0, "5", 0o755));
+  for (const f of files) {
+    const body = Buffer.from(f.content, "utf8");
+    blocks.push(header(f.path.replace(/^\/+/, ""), body.length, "0", 0o644), body, Buffer.alloc((512 - (body.length % 512)) % 512, 0));
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(blocks);
 }
 
 let cpuLimit: number | null = null;
@@ -73,6 +157,8 @@ export async function appCpuLimit(): Promise<number> {
 /** Starts an app container: its own memory and CPU cap, no extra privileges, only on the apps network. */
 export async function runApp(o: RunOptions) {
   const cpus = await appCpuLimit();
+  const volumes = o.volumes ?? [];
+  for (const folder of volumes) await ensureVolume(appVolumeName(o.slug, folder), { "tdp.app": o.slug, "tdp.path": folder });
   const container = await docker.createContainer({
     name: o.name,
     Image: o.image,
@@ -88,10 +174,71 @@ export async function runApp(o: RunOptions) {
       SecurityOpt: ["no-new-privileges"],
       LogConfig: { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } },
       Init: true,
+      Mounts: volumes.map((folder) => ({ Type: "volume" as const, Source: appVolumeName(o.slug, folder), Target: folder })),
     },
   });
+  if (o.files?.length) await container.putArchive(tarFiles(o.files), { path: "/" });
   await container.start();
   return container;
+}
+
+/**
+ * Runs a command inside a running container, like `docker exec`. Output goes to `stdout` when given
+ * (for dumps), else it's collected. `stdin` is streamed in and closed at its end (for restores).
+ */
+export async function execIn(
+  name: string,
+  cmd: string[],
+  opts: { env?: Record<string, string>; stdout?: Writable; stdin?: Readable; timeoutMs?: number } = {},
+): Promise<{ exitCode: number; output: string }> {
+  const exec = await docker.getContainer(name).exec({
+    Cmd: cmd,
+    Env: Object.entries(opts.env ?? {}).map(([k, v]) => `${k}=${v}`),
+    AttachStdout: true,
+    AttachStderr: true,
+    AttachStdin: Boolean(opts.stdin),
+  });
+  const stream = (await exec.start({ hijack: true, stdin: Boolean(opts.stdin) })) as unknown as NodeJS.ReadWriteStream & Readable;
+  let collected = "";
+  const keep = (chunk: Buffer) => {
+    collected = (collected + chunk.toString("utf8")).slice(-16_000);
+  };
+  const err = new PassThrough();
+  err.on("data", keep);
+  const out = opts.stdout ?? new PassThrough();
+  if (!opts.stdout) (out as PassThrough).on("data", keep);
+  docker.modem.demuxStream(stream, out, err);
+
+  const done = new Promise<void>((resolve, reject) => {
+    stream.on("end", resolve);
+    stream.on("close", resolve);
+    stream.on("error", reject);
+  });
+  if (opts.stdin) {
+    opts.stdin.on("error", (e) => stream.destroy(e));
+    opts.stdin.pipe(stream as unknown as Writable); // ends the input when the file is read
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const limit = opts.timeoutMs
+    ? new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          stream.destroy();
+          reject(new Error("The command took too long."));
+        }, opts.timeoutMs);
+      })
+    : null;
+  try {
+    await (limit ? Promise.race([done, limit]) : done);
+  } finally {
+    clearTimeout(timer);
+  }
+  // The exit code can lag a moment behind the end of the output.
+  let info = await exec.inspect();
+  for (let i = 0; i < 20 && info.Running; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    info = await exec.inspect();
+  }
+  return { exitCode: info.ExitCode ?? -1, output: collected };
 }
 
 export async function containerState(name: string): Promise<{ running: boolean; status: string; exitCode: number; restarting: boolean } | null> {

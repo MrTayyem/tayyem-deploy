@@ -3,7 +3,7 @@ import path from "node:path";
 /** Everything the panel keeps (database, secret key, uploads, build folders). A host folder in production. */
 export const DATA_DIR = process.env.TDP_DATA_DIR ?? "/data";
 export const PORT = Number(process.env.TDP_PORT ?? 3000);
-export const VERSION = process.env.TDP_VERSION ?? "0.2.0";
+export const VERSION = process.env.TDP_VERSION ?? "0.3.0";
 
 /** The router (Caddy) is controlled through a Unix socket shared only with the panel, never over the network. */
 export const CADDY_SOCKET = process.env.TDP_CADDY_SOCKET ?? "/run/tdp/caddy-admin.sock";
@@ -30,6 +30,12 @@ export const KEY_FILE = path.join(DATA_DIR, "secret.key");
 export const SETUP_CODE_FILE = path.join(DATA_DIR, "setup-code");
 export const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 export const BUILDS_DIR = path.join(DATA_DIR, "builds");
+/** Database dumps, one folder per database. */
+export const BACKUPS_DIR = path.join(DATA_DIR, "backups");
+
+export const DB_CONTAINER_PREFIX = "tdp-db-";
+/** Automatic backups kept per database (manual ones count too). */
+export const KEEP_BACKUPS = 10;
 
 /**
  * How the installer wired the router to the outside, so setup only offers what works here:

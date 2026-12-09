@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { getApp, getAppEnv, updateApp, type AppRecord } from "./apps.ts";
+import { getApp, getAppEnv, getAppFiles, updateApp, type AppRecord } from "./apps.ts";
+import { runtimeEnv } from "./databases.ts";
 import { BUILD_MEMORY_MB, BUILDS_DIR, DATA_DIR, MAX_LOG_BYTES, UPLOADS_DIR } from "./config.ts";
 import { db, now } from "./db.ts";
 import {
@@ -153,6 +154,8 @@ async function runDeploy(id: number, appId: number) {
     let image: string;
     let port = app.port;
     let commit: string | undefined;
+    // Java apps take longer to start, and to fail (a wrong database password shows after ~20 s).
+    let watchSeconds = 8;
 
     if (app.source.type === "image") {
       log(`\n▶ Pulling ${app.source.image}`);
@@ -190,13 +193,22 @@ async function runDeploy(id: number, appId: number) {
       const ctx = s.rootDir ? path.join(src, s.rootDir.replace(/^\/+/, "")) : src;
       if (!path.resolve(ctx).startsWith(path.resolve(src)) || !fs.existsSync(ctx)) throw new Error(`The project folder "${s.rootDir}" doesn't exist.`);
 
+      const userEnv = getAppEnv(appId);
+      const buildArgs = app.buildEnv.filter((k) => k in userEnv);
       const recipe = prepareRecipe(ctx, {
         kind: s.kind,
         dockerfile: s.type === "git" ? s.dockerfile || undefined : undefined,
         buildCommand: s.buildCommand || undefined,
         outputDir: s.outputDir || undefined,
+        javaVersion: s.javaVersion || undefined,
+        buildArgs,
       });
       log(`\n▶ ${recipe.summary}`);
+      if (buildArgs.length) log(`  Build variables: ${buildArgs.join(", ")}`);
+      if (recipe.runtime === "java") {
+        watchSeconds = 30;
+        if (app.memoryMb < 512) log(`  Note: Java apps usually need 512 MB to 1 GB of memory; this one has ${app.memoryMb} MB (App settings → Memory limit).`);
+      }
       if (!port) {
         port = recipe.port;
         if (!port) throw new Error("Couldn't find which port the app listens on. Set it in App settings → Port, then deploy again.");
@@ -207,13 +219,16 @@ async function runDeploy(id: number, appId: number) {
       image = `${appImageRepo(app.slug)}:${id}`;
       log(`\n▶ Building the image`);
       const dockerfile = path.join(ctx, recipe.dockerfile);
+      const argFlags = buildArgs.flatMap((k) => ["--build-arg", `${k}=${userEnv[k]}`]);
+      const mask = buildArgs.map((k) => userEnv[k]).filter((v) => v.length >= 4);
       if (await ensureBuilder(log)) {
-        await run("docker", ["buildx", "build", "--builder", BUILDER, "--progress=plain", "--pull", "--load", "-t", image, "-f", dockerfile, ctx], {
+        await run("docker", ["buildx", "build", "--builder", BUILDER, "--progress=plain", "--pull", "--load", ...argFlags, "-t", image, "-f", dockerfile, ctx], {
           env: BUILDX_ENV,
           log: raw,
+          mask,
         });
       } else {
-        await run("docker", ["build", "--progress=plain", "--pull", "-t", image, "-f", dockerfile, ctx], { env: { DOCKER_BUILDKIT: "1" }, log: raw });
+        await run("docker", ["build", "--progress=plain", "--pull", ...argFlags, "-t", image, "-f", dockerfile, ctx], { env: { DOCKER_BUILDKIT: "1" }, log: raw, mask });
       }
     }
 
@@ -222,10 +237,11 @@ async function runDeploy(id: number, appId: number) {
     const name = appContainerName(app.slug, id);
     log(`\n▶ Starting the new version`);
     await removeContainer(name);
-    await runApp({ name, image, env: getAppEnv(appId), memoryMb: app.memoryMb, slug: app.slug, port: port! });
+    await runApp(runOptions(app, name, image, port!));
 
     // A few seconds to catch apps that crash straight away.
-    for (let i = 0; i < 6; i++) {
+    if (watchSeconds > 8) log(`  Watching it for ${watchSeconds} s while it starts…`);
+    for (let i = 0; i < watchSeconds; i++) {
       await sleep(1000);
       const st = await containerState(name);
       if (!st || (!st.running && !st.restarting) || (st.restarting && i >= 2)) {
@@ -259,6 +275,11 @@ async function runDeploy(id: number, appId: number) {
   }
 }
 
+/** What every start of an app's container gets: variables (with linked databases), files and folders. */
+function runOptions(app: AppRecord, name: string, image: string, port: number) {
+  return { name, image, env: runtimeEnv(app.id), memoryMb: app.memoryMb, slug: app.slug, port, files: getAppFiles(app.id), volumes: app.volumes };
+}
+
 /** Restarts the app from an earlier successful image, without rebuilding. */
 export async function rollback(appId: number, deploymentId: number): Promise<number> {
   const app = getApp(appId);
@@ -273,7 +294,7 @@ export async function rollback(appId: number, deploymentId: number): Promise<num
   try {
     log(`▶ Restoring the version from deploy #${deploymentId}`);
     const name = appContainerName(app.slug, id);
-    await runApp({ name, image: dep.image, env: getAppEnv(appId), memoryMb: app.memoryMb, slug: app.slug, port: app.port! });
+    await runApp(runOptions(app, name, dep.image, app.port!));
     await sleep(3000);
     const st = await containerState(name);
     if (!st?.running) {
@@ -295,7 +316,7 @@ export async function rollback(appId: number, deploymentId: number): Promise<num
   return id;
 }
 
-/** Applies new environment variables or memory to the running version, without rebuilding. */
+/** Applies new variables, files, folders, databases or memory to the running version, without rebuilding. */
 export async function recreateContainer(app: AppRecord) {
   if (!app.image || !app.port) return;
   const id = Number(
@@ -304,7 +325,7 @@ export async function recreateContainer(app: AppRecord) {
   );
   try {
     const name = appContainerName(app.slug, id);
-    await runApp({ name, image: app.image, env: getAppEnv(app.id), memoryMb: app.memoryMb, slug: app.slug, port: app.port });
+    await runApp(runOptions(app, name, app.image, app.port));
     await sleep(2000);
     if (!(await containerState(name))?.running) {
       const output = await tailLogs(name, 30);

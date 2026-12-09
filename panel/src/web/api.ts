@@ -28,13 +28,13 @@ export const errorText = (err: unknown) => (err instanceof Error ? err.message :
 
 // ---- Types shared with the server ----------------------------------------------------------------
 
-export type BuildKind = "auto" | "dockerfile" | "node" | "static";
+export type BuildKind = "auto" | "dockerfile" | "node" | "static" | "java";
 export type AppStatus = "new" | "building" | "running" | "stopped" | "failed";
 
 export type Source =
-  | { type: "git"; repo: string; branch: string; hasToken: boolean; github: GithubLink | null; autoDeploy?: boolean; rootDir: string; dockerfile: string; kind: BuildKind; buildCommand: string; outputDir: string }
+  | { type: "git"; repo: string; branch: string; hasToken: boolean; github: GithubLink | null; autoDeploy?: boolean; rootDir: string; dockerfile: string; kind: BuildKind; buildCommand: string; outputDir: string; javaVersion?: string }
   | { type: "image"; image: string }
-  | { type: "upload"; rootDir: string; kind: BuildKind; buildCommand: string; outputDir: string; uploadedAt: string | null; uploadName: string | null };
+  | { type: "upload"; rootDir: string; kind: BuildKind; buildCommand: string; outputDir: string; javaVersion?: string; uploadedAt: string | null; uploadName: string | null };
 
 export interface DeploySummary {
   id: number;
@@ -56,14 +56,85 @@ export interface App {
   status: AppStatus;
   container: string | null;
   image: string | null;
+  buildEnv: string[];
+  volumes: string[];
   createdAt: string;
   updatedAt: string;
   lastDeploy: DeploySummary | null;
 }
 
+export interface AppFile {
+  path: string;
+  content: string;
+}
+
+export interface AppDomain {
+  id: number;
+  hostname: string;
+  redirect: boolean;
+  managed: boolean;
+}
+
 export interface AppDetail extends App {
   env: Record<string, string>;
+  linkedEnv: Record<string, string>;
+  databaseIds: number[];
+  files: AppFile[];
+  domains: AppDomain[];
+  mainManaged: boolean;
   live: { running: boolean; status: string; exitCode: number; restarting: boolean } | null;
+}
+
+export interface DnsCheck {
+  hostname: string;
+  managed: boolean;
+  ok: boolean;
+  expected: { type: "A" | "CNAME"; name: string; value: string } | null;
+  found: string[];
+}
+
+export interface Zones {
+  mode: "tunnel" | "public" | "nginx";
+  main: string;
+  zones: string[];
+  externalAllowed: boolean;
+  publicIp: string | null;
+}
+
+export type Engine = "mysql" | "postgres" | "redis";
+export type DbStatus = "starting" | "running" | "stopped" | "failed";
+
+export interface EngineInfo {
+  label: string;
+  versions: string[];
+  defaultMemoryMb: number;
+  port: number;
+}
+
+export interface Database {
+  id: number;
+  slug: string;
+  name: string;
+  engine: Engine;
+  engineLabel: string;
+  version: string;
+  dbName: string;
+  username: string;
+  memoryMb: number;
+  localPort: number | null;
+  status: DbStatus;
+  error: string | null;
+  host: string;
+  port: number;
+  createdAt: string;
+  apps: { id: number; name: string }[];
+}
+
+export interface DatabaseDetail extends Database {
+  live: { running: boolean; status: string } | null;
+  connection: { host: string; port: number; database: string; username: string; password: string; url: string; jdbcUrl: string | null; env: Record<string, string> };
+  backups: { file: string; size: number; createdAt: string }[];
+  backupsSupported: boolean;
 }
 
 export interface Deployment {
@@ -124,6 +195,12 @@ export type GithubStatus =
       installations: { id: number; account: string; selection: "all" | "selected" }[];
       problem: string | null;
     };
+
+export function fileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 export function timeAgo(iso: string | null | undefined) {
   if (!iso) return "—";

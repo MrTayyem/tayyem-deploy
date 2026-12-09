@@ -1,7 +1,21 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, errorText, type GithubLink, type State } from "../api";
+import { api, errorText, type AppFile, type GithubLink, type State } from "../api";
 import { AutoDeployToggle, BranchSelect, RepoPicker } from "../github";
-import { BuildSettings, EnvEditor, MEMORY_OPTIONS, emptyBuild, fromRows, type BuildFields, type EnvRow } from "../forms";
+import {
+  AddressHint,
+  BuildSettings,
+  DatabasePicker,
+  EnvEditor,
+  FilesEditor,
+  MEMORY_OPTIONS,
+  VolumesEditor,
+  buildKeysFromRows,
+  emptyBuild,
+  fromRows,
+  useZones,
+  type BuildFields,
+  type EnvRow,
+} from "../forms";
 import { navigate } from "../router";
 import { Alert, Button, Field, PageHeader, Section, cx } from "../ui";
 
@@ -29,7 +43,12 @@ export function NewApp() {
   const [port, setPort] = useState("");
   const [memory, setMemory] = useState(512);
   const [env, setEnv] = useState<EnvRow[]>([]);
+  const [databaseIds, setDatabaseIds] = useState<number[]>([]);
+  const [files, setFiles] = useState<AppFile[]>([]);
+  const [volumes, setVolumes] = useState<string[]>([]);
+  const [more, setMore] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  const zones = useZones();
   const [domain, setDomain] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -63,9 +82,20 @@ export function NewApp() {
             : { type: "git", repo, branch, token: token || undefined, autoDeploy, ...build }
           : kind === "image"
             ? { type: "image", image }
-            : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir };
+            : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir, javaVersion: build.javaVersion };
       const res = await api<{ id: number; deploymentId: number | null }>("/apps", {
-        body: { name, source, hostname: hostname || null, port: port ? Number(port) : null, memoryMb: memory, env: fromRows(env) },
+        body: {
+          name,
+          source,
+          hostname: hostname || null,
+          port: port ? Number(port) : null,
+          memoryMb: memory,
+          env: fromRows(env),
+          buildEnv: buildKeysFromRows(env),
+          databaseIds,
+          files: files.filter((f) => f.path.trim()),
+          volumes: volumes.map((v) => v.trim()).filter(Boolean),
+        },
       });
       if (kind === "upload" && file) {
         const form = new FormData();
@@ -186,7 +216,21 @@ export function NewApp() {
           <Field label="Name" htmlFor="name">
             <input id="name" className="input" value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} />
           </Field>
-          <Field label="Address" htmlFor="hostname" hint={hostname && domain && !hostname.includes(".") ? `https://${hostname}.${domain}` : "Leave empty to run it without a public address."}>
+          <Field
+            label="Address"
+            htmlFor="hostname"
+            hint={
+              hostname && domain && !hostname.includes(".") ? (
+                `https://${hostname}.${domain}`
+              ) : hostname ? (
+                <AddressHint zones={zones} />
+              ) : (
+                <>
+                  Leave empty to run it without a public address. <AddressHint zones={zones} />
+                </>
+              )
+            }
+          >
             <div className="flex items-center">
               <input id="hostname" className="input rounded-r-none" placeholder="blog" value={hostname} onChange={(e) => setHostname(e.target.value)} />
               {domain && !hostname.includes(".") && <span className="rounded-r-lg border border-l-0 border-zinc-700 bg-zinc-800 px-3 py-2 text-sm text-zinc-400">.{domain}</span>}
@@ -195,7 +239,7 @@ export function NewApp() {
           <Field label="Port the app listens on" htmlFor="port" hint={kind === "image" ? "Required for images, for example 80 for nginx." : "Leave empty to detect it."}>
             <input id="port" type="number" min={1} max={65535} className="input" value={port} onChange={(e) => setPort(e.target.value)} required={kind === "image"} />
           </Field>
-          <Field label="Memory limit" htmlFor="memory" hint="The app is stopped and restarted if it goes over this.">
+          <Field label="Memory limit" htmlFor="memory" hint="The app is restarted if it goes over this. Java apps: 512 MB to 1 GB.">
             <select id="memory" className="input" value={memory} onChange={(e) => setMemory(Number(e.target.value))}>
               {MEMORY_OPTIONS.map((m) => (
                 <option key={m} value={m}>
@@ -207,9 +251,29 @@ export function NewApp() {
         </div>
       </Section>
 
-      <Section title="Environment variables" description="Settings and secrets the app reads at runtime. Stored encrypted.">
+      <Section title="Database" description="Link a database and its connection settings are added to the app's variables.">
+        <DatabasePicker value={databaseIds} onChange={setDatabaseIds} />
+      </Section>
+
+      <Section title="Environment variables" description="Settings and secrets the app reads. Stored encrypted.">
         <EnvEditor rows={env} onChange={setEnv} />
       </Section>
+
+      <div>
+        <button type="button" className="text-sm text-indigo-300 hover:text-indigo-200" onClick={() => setMore(!more)} aria-expanded={more}>
+          {more ? "▾" : "▸"} Config files and saved folders (optional)
+        </button>
+        {more && (
+          <div className="mt-3 space-y-4">
+            <Section title="Config files" description="Files written into the container, like an application.properties or a credentials file.">
+              <FilesEditor files={files} onChange={setFiles} />
+            </Section>
+            <Section title="Saved folders" description="Folders that keep their files across deploys, like uploads.">
+              <VolumesEditor volumes={volumes} onChange={setVolumes} />
+            </Section>
+          </div>
+        )}
+      </div>
 
       {error && <Alert>{error}</Alert>}
       <div className="flex justify-end gap-2">

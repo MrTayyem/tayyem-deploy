@@ -89,8 +89,9 @@ export function Alert({ tone = "error", children }: { tone?: "error" | "info" | 
   );
 }
 
-const STATUS: Record<AppStatus | "queued" | "success", { label: string; dot: string; text: string }> = {
+const STATUS: Record<AppStatus | "queued" | "success" | "starting", { label: string; dot: string; text: string }> = {
   new: { label: "Not deployed", dot: "bg-zinc-500", text: "text-zinc-400" },
+  starting: { label: "Starting", dot: "bg-sky-400 animate-pulse", text: "text-sky-300" },
   building: { label: "Deploying", dot: "bg-sky-400 animate-pulse", text: "text-sky-300" },
   queued: { label: "Waiting", dot: "bg-zinc-400 animate-pulse", text: "text-zinc-300" },
   running: { label: "Running", dot: "bg-emerald-400", text: "text-emerald-300" },

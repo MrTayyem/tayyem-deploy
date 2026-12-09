@@ -14,6 +14,7 @@ import {
   deleteAppRow,
   getApp,
   getAppEnv,
+  getAppFiles,
   hostnameTaken,
   insertApp,
   listApps,
@@ -47,13 +48,50 @@ import {
   ensureTunnelContainer,
   followLogs,
   hostInfo,
+  appVolumes,
   removeAppImages,
   removeContainer,
+  removeVolume,
+  tailLogs,
   restartContainer,
   startContainer,
   stopContainer,
 } from "./docker.ts";
-import { cloudflareTunnelToken, forgetHostname, getPlatform, normalizeHostname, pointHostname, requirePlatform, syncRouter } from "./platform.ts";
+import {
+  checkDns,
+  cloudflareTunnelToken,
+  cloudflareZones,
+  forgetHostname,
+  getPlatform,
+  pointHostname,
+  requirePlatform,
+  resolveHostname,
+  syncRouter,
+} from "./platform.ts";
+import {
+  appDatabaseIds,
+  backupDatabase,
+  backupPath,
+  checkDatabases,
+  connection,
+  createDatabase,
+  databaseAction,
+  databaseInput,
+  databasePatch,
+  dbContainerName,
+  updateDatabase,
+  deleteDatabase,
+  ENGINES,
+  getDatabase,
+  linkedApps,
+  linkedEnv,
+  listBackups,
+  listDatabases,
+  publicDatabase,
+  restoreDatabase,
+  setAppDatabases,
+  startBackupSchedule,
+} from "./databases.ts";
 import { routerReachable } from "./router.ts";
 import { encrypt } from "./secrets.ts";
 import { handlePush, startPoller } from "./autodeploy.ts";
@@ -272,28 +310,64 @@ app.get("/api/apps", async () => {
   return listApps().map((a) => ({ ...publicApp(a), lastDeploy: last.get(a.id) ?? null }));
 });
 
+interface DomainRow {
+  id: number;
+  app_id: number;
+  hostname: string;
+  zone_id: string | null;
+  record_id: string | null;
+  redirect: number;
+  created_at: string;
+}
+const appDomains = (appId: number) => db.prepare("SELECT * FROM domains WHERE app_id = ? ORDER BY id").all(appId) as unknown as DomainRow[];
+
 app.get("/api/apps/:id", async (request) => {
   const a = findApp(request);
   const live = a.container ? await containerState(a.container) : null;
-  return { ...publicApp(a), env: getAppEnv(a.id), live, lastDeploy: lastDeploys().get(a.id) ?? null };
+  return {
+    ...publicApp(a),
+    env: getAppEnv(a.id),
+    linkedEnv: linkedEnv(a.id),
+    databaseIds: appDatabaseIds(a.id),
+    files: getAppFiles(a.id),
+    domains: appDomains(a.id).map((d) => ({ id: d.id, hostname: d.hostname, redirect: Boolean(d.redirect), managed: Boolean(d.zone_id) })),
+    mainManaged: a.dnsRecordId !== null,
+    live,
+    lastDeploy: lastDeploys().get(a.id) ?? null,
+  };
 });
+
+/** Checks an address isn't the panel's or another app's. */
+function assertFree(p: { panelHost: string }, hostname: string, appId?: number) {
+  if (hostname === p.panelHost || hostnameTaken(hostname, appId)) throw new HttpError(409, `${hostname} is already in use.`);
+}
 
 app.post("/api/apps", async (request) => {
   const p = requirePlatform();
   const input = appInput.parse(request.body);
-  const hostname = input.hostname ? normalizeHostname(input.hostname, p.zoneName) : null;
-  if (hostname && (hostname === p.panelHost || hostnameTaken(hostname))) throw new HttpError(409, `${hostname} is already in use.`);
+  const host = input.hostname ? await resolveHostname(p, input.hostname) : null;
+  if (host) assertFree(p, host.hostname);
 
   const slug = slugify(input.name);
   const source = toSource(input.source);
-  const id = insertApp({ slug, name: input.name, source, hostname, port: input.port ?? null, env: input.env, memoryMb: input.memoryMb });
-  if (hostname) {
-    try {
-      updateApp(id, { dnsRecordId: await pointHostname(p, hostname) });
-    } catch (err) {
-      deleteAppRow(id);
-      throw err;
-    }
+  const id = insertApp({
+    slug,
+    name: input.name,
+    source,
+    hostname: host?.hostname ?? null,
+    port: input.port ?? null,
+    env: input.env,
+    memoryMb: input.memoryMb,
+    buildEnv: input.buildEnv,
+    files: input.files,
+    volumes: input.volumes,
+  });
+  try {
+    setAppDatabases(id, input.databaseIds);
+    if (host) updateApp(id, { dnsRecordId: await pointHostname(p, host.hostname, host.zoneId), dnsZoneId: host.zoneId });
+  } catch (err) {
+    deleteAppRow(id);
+    throw err instanceof CloudflareError ? err : new HttpError(400, (err as Error).message);
   }
   const deploymentId = source.type === "upload" ? null : startDeploy(id, "created");
   return { id, deploymentId };
@@ -311,39 +385,154 @@ app.patch("/api/apps/:id", async (request) => {
 
   let hostname = a.hostname;
   let dnsRecordId = a.dnsRecordId;
+  let dnsZoneId = a.dnsZoneId;
   if (input.hostname !== undefined) {
-    const next = input.hostname ? normalizeHostname(input.hostname, p.zoneName) : null;
-    if (next !== a.hostname) {
-      if (next && (next === p.panelHost || hostnameTaken(next, a.id))) throw new HttpError(409, `${next} is already in use.`);
-      const newRecord = next ? await pointHostname(p, next) : null;
-      await forgetHostname(p, a.dnsRecordId);
-      hostname = next;
+    const next = input.hostname ? await resolveHostname(p, input.hostname) : null;
+    if ((next?.hostname ?? null) !== a.hostname) {
+      if (!next && appDomains(a.id).length) throw new HttpError(400, "Remove the app's other addresses first, or keep a main address.");
+      if (next && db.prepare("SELECT 1 FROM domains WHERE hostname = ? AND app_id = ?").get(next.hostname, a.id)) {
+        throw new HttpError(409, `${next.hostname} is already one of this app's other addresses. Remove it there first.`);
+      }
+      if (next) assertFree(p, next.hostname, a.id);
+      const newRecord = next ? await pointHostname(p, next.hostname, next.zoneId) : null;
+      await forgetHostname(p, a.dnsRecordId, a.dnsZoneId);
+      hostname = next?.hostname ?? null;
       dnsRecordId = newRecord;
+      dnsZoneId = next?.zoneId ?? null;
     }
   }
 
-  updateApp(a.id, { name: input.name, source, hostname, dnsRecordId, port: input.port, env: input.env, memoryMb: input.memoryMb });
+  const oldFiles = JSON.stringify(getAppFiles(a.id));
+  updateApp(a.id, {
+    name: input.name,
+    source,
+    hostname,
+    dnsRecordId,
+    dnsZoneId,
+    port: input.port,
+    env: input.env,
+    memoryMb: input.memoryMb,
+    buildEnv: input.buildEnv,
+    files: input.files,
+    volumes: input.volumes,
+  });
   await syncRouter();
 
-  const runtimeChanged = input.env !== undefined || (input.memoryMb !== undefined && input.memoryMb !== a.memoryMb) || (input.port !== undefined && input.port !== a.port);
+  const runtimeChanged =
+    input.env !== undefined ||
+    (input.memoryMb !== undefined && input.memoryMb !== a.memoryMb) ||
+    (input.port !== undefined && input.port !== a.port) ||
+    (input.files !== undefined && JSON.stringify(input.files) !== oldFiles) ||
+    (input.volumes !== undefined && JSON.stringify(input.volumes) !== JSON.stringify(a.volumes));
   let restarted = false;
   if (runtimeChanged && a.status === "running" && a.container) {
     await recreateContainer(getApp(a.id)!);
     restarted = true;
   }
-  return { ok: true, restarted, needsDeploy: Boolean(source) };
+  const buildEnvChanged = input.buildEnv !== undefined && JSON.stringify(input.buildEnv) !== JSON.stringify(a.buildEnv);
+  return { ok: true, restarted, needsDeploy: Boolean(source) || buildEnvChanged };
 });
 
 app.delete("/api/apps/:id", async (request) => {
   const p = requirePlatform();
   const a = findApp(request);
+  const { keepData } = z.object({ keepData: z.coerce.boolean().default(false) }).parse(request.query ?? {});
   for (const c of await appContainers(a.slug)) await removeContainer(c.Names[0].replace(/^\//, ""));
   await removeAppImages(a.slug);
-  await forgetHostname(p, a.dnsRecordId).catch((err) => request.log.warn(err, "DNS record not removed"));
+  if (!keepData) for (const v of await appVolumes(a.slug)) await removeVolume(v).catch((err) => request.log.warn(err, "volume not removed"));
+  await forgetHostname(p, a.dnsRecordId, a.dnsZoneId).catch((err) => request.log.warn(err, "DNS record not removed"));
+  for (const d of appDomains(a.id)) await forgetHostname(p, d.record_id, d.zone_id).catch((err) => request.log.warn(err, "DNS record not removed"));
   fs.rmSync(uploadPath(a.slug), { force: true });
   deleteAppRow(a.id);
   await syncRouter();
   return { ok: true };
+});
+
+// ---- Extra addresses ------------------------------------------------------------------------------
+
+app.post("/api/apps/:id/domains", async (request) => {
+  const p = requirePlatform();
+  const a = findApp(request);
+  const body = z.object({ hostname: z.string().trim().min(1).max(253), redirect: z.boolean().default(false) }).parse(request.body);
+  if (!a.hostname) throw new HttpError(400, "Give the app a main address first (Settings → Address).");
+  if (appDomains(a.id).length >= 20) throw new HttpError(400, "An app can have at most 20 other addresses.");
+  const host = await resolveHostname(p, body.hostname);
+  if (host.hostname === a.hostname) throw new HttpError(409, "That's already the app's main address.");
+  assertFree(p, host.hostname);
+  const recordId = await pointHostname(p, host.hostname, host.zoneId);
+  db.prepare("INSERT INTO domains (app_id, hostname, zone_id, record_id, redirect, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+    a.id,
+    host.hostname,
+    host.zoneId,
+    recordId,
+    body.redirect ? 1 : 0,
+    new Date().toISOString(),
+  );
+  await syncRouter();
+  return { ok: true, hostname: host.hostname, managed: Boolean(host.zoneId) };
+});
+
+const findDomain = (request: FastifyRequest) => {
+  const d = db.prepare("SELECT * FROM domains WHERE id = ?").get(idParam(request)) as DomainRow | undefined;
+  if (!d) throw new HttpError(404, "Address not found.");
+  return d;
+};
+
+app.patch("/api/domains/:id", async (request) => {
+  const d = findDomain(request);
+  const { redirect } = z.object({ redirect: z.boolean() }).parse(request.body);
+  db.prepare("UPDATE domains SET redirect = ? WHERE id = ?").run(redirect ? 1 : 0, d.id);
+  await syncRouter();
+  return { ok: true };
+});
+
+app.delete("/api/domains/:id", async (request) => {
+  const p = requirePlatform();
+  const d = findDomain(request);
+  await forgetHostname(p, d.record_id, d.zone_id);
+  db.prepare("DELETE FROM domains WHERE id = ?").run(d.id);
+  await syncRouter();
+  return { ok: true };
+});
+
+/** Whether each of the app's addresses already leads to this server. */
+app.get("/api/apps/:id/dns", async (request) => {
+  const p = requirePlatform();
+  const a = findApp(request);
+  const hosts: { hostname: string; managed: boolean }[] = [];
+  if (a.hostname) hosts.push({ hostname: a.hostname, managed: a.dnsRecordId !== null });
+  for (const d of appDomains(a.id)) hosts.push({ hostname: d.hostname, managed: Boolean(d.zone_id) });
+  return { mode: p.mode, publicIp: p.publicIp, checks: await Promise.all(hosts.map((h) => checkDns(p, h.hostname, h.managed))) };
+});
+
+/** The Cloudflare domains the saved token can manage, for the address hints. */
+app.get("/api/zones", async () => {
+  const p = requirePlatform();
+  try {
+    const zones = await cloudflareZones();
+    return { mode: p.mode, main: p.zoneName, zones: zones.filter((z) => p.mode !== "tunnel" || z.accountId === p.accountId).map((z) => z.name), externalAllowed: p.mode !== "tunnel", publicIp: p.publicIp };
+  } catch {
+    return { mode: p.mode, main: p.zoneName, zones: [p.zoneName], externalAllowed: p.mode !== "tunnel", publicIp: p.publicIp };
+  }
+});
+
+// ---- Databases linked to an app ---------------------------------------------------------------------
+
+app.put("/api/apps/:id/databases", async (request) => {
+  const a = findApp(request);
+  const { databaseIds } = z.object({ databaseIds: z.array(z.number().int().positive()).max(5) }).parse(request.body);
+  const before = JSON.stringify(appDatabaseIds(a.id).sort());
+  try {
+    setAppDatabases(a.id, databaseIds);
+  } catch (err) {
+    throw new HttpError(400, (err as Error).message);
+  }
+  let restarted = false;
+  if (before !== JSON.stringify(appDatabaseIds(a.id).sort()) && a.status === "running" && a.container) {
+    await recreateContainer(getApp(a.id)!);
+    restarted = true;
+  }
+  return { ok: true, restarted };
 });
 
 app.post("/api/apps/:id/deploy", async (request) => {
@@ -471,6 +660,128 @@ app.get("/api/apps/:id/logs/stream", async (request, reply) => {
   logs.stop();
 });
 
+// ---- Databases ---------------------------------------------------------------------------------------
+
+const findDatabase = (request: FastifyRequest) => {
+  const d = getDatabase(idParam(request));
+  if (!d) throw new HttpError(404, "Database not found.");
+  return d;
+};
+
+app.get("/api/databases", async () => {
+  const engines = Object.fromEntries(Object.entries(ENGINES).map(([k, e]) => [k, { label: e.label, versions: e.versions, defaultMemoryMb: e.defaultMemoryMb, port: e.port }]));
+  return {
+    engines,
+    databases: listDatabases().map((d) => ({ ...publicDatabase(d), apps: linkedApps(d.id) })),
+  };
+});
+
+app.post("/api/databases", async (request) => {
+  const input = databaseInput.parse(request.body);
+  try {
+    return { id: await createDatabase(input) };
+  } catch (err) {
+    throw new HttpError(400, (err as Error).message);
+  }
+});
+
+app.get("/api/databases/:id", async (request) => {
+  const d = findDatabase(request);
+  const live = await containerState(dbContainerName(d.slug));
+  return { ...publicDatabase(d), live, connection: connection(d), apps: linkedApps(d.id), backups: listBackups(d), backupsSupported: ENGINES[d.engine].sql };
+});
+
+app.patch("/api/databases/:id", async (request) => {
+  const d = findDatabase(request);
+  try {
+    return { ok: true, restarted: await updateDatabase(d.id, databasePatch.parse(request.body)) };
+  } catch (err) {
+    if (err instanceof z.ZodError) throw err;
+    throw new HttpError(400, (err as Error).message);
+  }
+});
+
+app.delete("/api/databases/:id", async (request) => {
+  const d = findDatabase(request);
+  const { keepData } = z.object({ keepData: z.coerce.boolean().default(false) }).parse(request.query ?? {});
+  try {
+    await deleteDatabase(d.id, keepData);
+  } catch (err) {
+    throw new HttpError(400, (err as Error).message);
+  }
+  return { ok: true };
+});
+
+app.post("/api/databases/:id/:action(start|stop|restart)", async (request) => {
+  const d = findDatabase(request);
+  await databaseAction(d.id, (request.params as { action: "start" | "stop" | "restart" }).action);
+  return { ok: true };
+});
+
+app.get("/api/databases/:id/logs", async (request) => {
+  const d = findDatabase(request);
+  return { text: await tailLogs(dbContainerName(d.slug), 200) };
+});
+
+app.post("/api/databases/:id/backups", async (request) => {
+  const d = findDatabase(request);
+  try {
+    return await backupDatabase(d.id, "manual");
+  } catch (err) {
+    throw new HttpError(400, (err as Error).message);
+  }
+});
+
+app.get("/api/databases/:id/backups/:file", async (request, reply) => {
+  const d = findDatabase(request);
+  const file = (request.params as { file: string }).file;
+  const p = backupPath(d, file);
+  if (!p) throw new HttpError(404, "Backup not found.");
+  reply.header("Content-Type", "application/gzip");
+  reply.header("Content-Disposition", `attachment; filename="${file}"`);
+  return reply.send(fs.createReadStream(p));
+});
+
+app.delete("/api/databases/:id/backups/:file", async (request) => {
+  const d = findDatabase(request);
+  const p = backupPath(d, (request.params as { file: string }).file);
+  if (!p) throw new HttpError(404, "Backup not found.");
+  fs.rmSync(p, { force: true });
+  return { ok: true };
+});
+
+/** Restores from an uploaded .sql or .sql.gz file, or from one of the saved backups. */
+app.post("/api/databases/:id/restore", async (request) => {
+  const d = findDatabase(request);
+  const lines: string[] = [];
+  if (request.isMultipart()) {
+    const file = await request.file();
+    if (!file) throw new HttpError(400, "Choose a .sql or .sql.gz file.");
+    if (!/\.sql(\.gz)?$/i.test(file.filename)) throw new HttpError(400, "Upload a .sql or .sql.gz file.");
+    const tmp = path.join(UPLOADS_DIR, `restore-${d.slug}-${Date.now()}.part`);
+    try {
+      await pipeline(file.file, fs.createWriteStream(tmp, { mode: 0o600 }));
+      if (file.file.truncated) throw new HttpError(413, `The file is larger than ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB.`);
+      await restoreDatabase(d.id, tmp, (l) => lines.push(l));
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, (err as Error).message);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  } else {
+    const { file } = z.object({ file: z.string().max(200) }).parse(request.body);
+    const p = backupPath(d, file);
+    if (!p) throw new HttpError(404, "Backup not found.");
+    try {
+      await restoreDatabase(d.id, p, (l) => lines.push(l));
+    } catch (err) {
+      throw new HttpError(400, (err as Error).message);
+    }
+  }
+  return { ok: true, messages: lines };
+});
+
 // ---- Settings --------------------------------------------------------------------------------------
 
 app.get("/api/settings", async () => {
@@ -505,6 +816,7 @@ app.post("/api/settings/cloudflare-token", async (request) => {
   const zones = await listZones(token);
   if (!zones.some((z) => z.id === p.zoneId)) throw new HttpError(400, `The new token can't manage ${p.zoneName}.`);
   setSetting("cloudflareToken", encrypt(token));
+  await cloudflareZones(true).catch(() => {});
   return { ok: true };
 });
 
@@ -608,6 +920,8 @@ async function bootstrap() {
   }
 
   startPoller((msg) => app.log.warn(msg));
+  await checkDatabases().catch((err) => app.log.warn(err, "databases"));
+  startBackupSchedule((msg) => app.log.warn(msg));
 
   const p = getPlatform();
   if (p?.mode === "tunnel" && p.tunnelId) {

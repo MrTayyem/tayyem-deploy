@@ -303,8 +303,9 @@ case "${1:-help}" in
     echo "Applying Nginx sites and certificates…"
     python3 /usr/local/lib/tayyem-deploy/nginx-sync --print ;;
   uninstall)
-    echo "This stops Tayyem Deploy and removes the panel, the router and every app it runs."
-    echo "Your data folder /var/lib/tayyem-deploy is kept unless you delete it yourself."
+    echo "This stops Tayyem Deploy and removes the panel, the router, every app and every database container."
+    echo "Kept unless you delete them yourself: the data folder /var/lib/tayyem-deploy (settings and database"
+    echo "backups) and the Docker volumes with database data and saved folders (docker volume ls | grep tdp-)."
     read -r -p "Type UNINSTALL to continue: " answer </dev/tty
     [ "$answer" = "UNINSTALL" ] || { echo "Cancelled."; exit 1; }
     docker ps -aq --filter label=tdp.managed=1 | xargs -r docker rm -f

@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { api, duration, errorText, timeAgo, type AppDetail as Detail, type Deployment } from "../api";
-import { BuildSettings, EnvEditor, MEMORY_OPTIONS, fromRows, toRows, type BuildFields, type EnvRow } from "../forms";
+import { api, duration, errorText, timeAgo, type AppDetail as Detail, type AppFile, type Deployment, type DnsCheck } from "../api";
+import {
+  AddressHint,
+  BuildSettings,
+  DatabasePicker,
+  EnvEditor,
+  FilesEditor,
+  MEMORY_OPTIONS,
+  VolumesEditor,
+  buildKeysFromRows,
+  fromRows,
+  toRows,
+  useZones,
+  type BuildFields,
+  type EnvRow,
+} from "../forms";
 import { AutoDeployToggle, BranchSelect } from "../github";
 import { navigate } from "../router";
 import { Alert, Button, Field, LogBox, PageHeader, Section, StatusBadge, cx } from "../ui";
 
-type Tab = "deploys" | "logs" | "settings";
+type Tab = "deploys" | "logs" | "domains" | "settings";
 
 export function AppDetail({ id }: { id: number }) {
   const [app, setApp] = useState<Detail | null>(null);
@@ -112,6 +126,7 @@ export function AppDetail({ id }: { id: number }) {
           [
             ["deploys", "Deploys"],
             ["logs", "Live logs"],
+            ["domains", "Addresses"],
             ["settings", "Settings"],
           ] as const
         ).map(([t, label]) => (
@@ -129,6 +144,7 @@ export function AppDetail({ id }: { id: number }) {
 
       {tab === "deploys" && <Deploys appId={id} deploys={deploys} selected={selected} onSelect={setSelected} current={app.image} onChange={load} />}
       {tab === "logs" && (app.container ? <LiveLogs appId={id} key={app.container} /> : <Alert tone="info">Deploy the app to see its logs.</Alert>)}
+      {tab === "domains" && <Addresses app={app} onChange={load} />}
       {tab === "settings" && <AppSettings app={app} onSaved={(msg) => (setNotice(msg), load())} />}
     </>
   );
@@ -268,14 +284,20 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
   const [hostname, setHostname] = useState(app.hostname ?? "");
   const [port, setPort] = useState(app.port ? String(app.port) : "");
   const [memory, setMemory] = useState(app.memoryMb);
-  const [env, setEnv] = useState<EnvRow[]>(toRows(app.env));
+  const [env, setEnv] = useState<EnvRow[]>(toRows(app.env, app.buildEnv));
+  const [databaseIds, setDatabaseIds] = useState<number[]>(app.databaseIds);
+  const [files, setFiles] = useState<AppFile[]>(app.files);
+  const [volumes, setVolumes] = useState<string[]>(app.volumes);
+  const zones = useZones();
   const [repo, setRepo] = useState(src.type === "git" ? src.repo : "");
   const [branch, setBranch] = useState(src.type === "git" ? src.branch : "");
   const [token, setToken] = useState("");
   const [autoDeploy, setAutoDeploy] = useState(src.type === "git" ? Boolean(src.autoDeploy) : false);
   const [image, setImage] = useState(src.type === "image" ? src.image : "");
   const [build, setBuild] = useState<BuildFields>(
-    src.type === "image" ? { rootDir: "", kind: "auto", buildCommand: "", outputDir: "", dockerfile: "" } : { dockerfile: "", ...src, ...(src.type === "git" ? { dockerfile: src.dockerfile } : {}) },
+    src.type === "image"
+      ? { rootDir: "", kind: "auto", buildCommand: "", outputDir: "", dockerfile: "", javaVersion: "" }
+      : { rootDir: src.rootDir, kind: src.kind, buildCommand: src.buildCommand, outputDir: src.outputDir, dockerfile: src.type === "git" ? src.dockerfile : "", javaVersion: src.javaVersion ?? "" },
   );
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -288,16 +310,37 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
     try {
       const source =
         src.type === "git"
-          ? { type: "git", repo, branch, token: token || undefined, github: src.github ?? null, autoDeploy, rootDir: build.rootDir, dockerfile: build.dockerfile, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir }
+          ? { type: "git", repo, branch, token: token || undefined, github: src.github ?? null, autoDeploy, ...build }
           : src.type === "image"
             ? { type: "image", image }
-            : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir };
+            : { type: "upload", rootDir: build.rootDir, kind: build.kind, buildCommand: build.buildCommand, outputDir: build.outputDir, javaVersion: build.javaVersion };
       const r = await api<{ restarted: boolean; needsDeploy: boolean }>(`/apps/${app.id}`, {
         method: "PATCH",
-        body: { name, hostname: hostname || null, port: port ? Number(port) : null, memoryMb: memory, env: fromRows(env), source },
+        body: {
+          name,
+          hostname: hostname || null,
+          port: port ? Number(port) : null,
+          memoryMb: memory,
+          env: fromRows(env),
+          buildEnv: buildKeysFromRows(env),
+          files: files.filter((f) => f.path.trim()),
+          volumes: volumes.map((v) => v.trim()).filter(Boolean),
+          source,
+        },
       });
+      let restarted = r.restarted;
+      if ([...databaseIds].sort().join() !== [...app.databaseIds].sort().join()) {
+        const d = await api<{ restarted: boolean }>(`/apps/${app.id}/databases`, { method: "PUT", body: { databaseIds } });
+        restarted ||= d.restarted;
+      }
       setToken("");
-      onSaved(r.restarted ? "Saved, and the app was restarted with the new settings." : "Saved. Source and build changes apply on the next deploy.");
+      onSaved(
+        restarted
+          ? "Saved, and the app was restarted with the new settings."
+          : r.needsDeploy
+            ? "Saved. Source, build and build-variable changes apply on the next deploy."
+            : "Saved.",
+      );
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -322,7 +365,7 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
   }
 
   async function remove() {
-    if (!window.confirm(`Delete ${app.name}? Its container, images and DNS record are removed. This can't be undone.`)) return;
+    if (!window.confirm(`Delete ${app.name}? Its container, images, saved folders and DNS records are removed. This can't be undone.`)) return;
     setBusy("delete");
     try {
       await api(`/apps/${app.id}`, { method: "DELETE" });
@@ -340,7 +383,15 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
           <Field label="Name" htmlFor="s-name">
             <input id="s-name" className="input" value={name} onChange={(e) => setName(e.target.value)} required />
           </Field>
-          <Field label="Address" htmlFor="s-host" hint="Changing it moves the DNS record. Empty removes the public address.">
+          <Field
+            label="Main address"
+            htmlFor="s-host"
+            hint={
+              <>
+                Changing it moves the DNS record. Empty removes the public address. <AddressHint zones={zones} />
+              </>
+            }
+          >
             <input id="s-host" className="input" value={hostname} onChange={(e) => setHostname(e.target.value)} />
           </Field>
           <Field label="Port" htmlFor="s-port">
@@ -406,8 +457,20 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
         </div>
       </Section>
 
-      <Section title="Environment variables" description="Saving restarts the app with the new values (no rebuild).">
-        <EnvEditor rows={env} onChange={setEnv} />
+      <Section title="Database" description="Linked databases add their connection settings to the app's variables. Saving restarts the app.">
+        <DatabasePicker value={databaseIds} onChange={setDatabaseIds} />
+      </Section>
+
+      <Section title="Environment variables" description="Saving restarts the app with the new values (no rebuild). Build variables apply on the next deploy.">
+        <EnvEditor rows={env} onChange={setEnv} linked={app.linkedEnv} />
+      </Section>
+
+      <Section title="Config files" description="Written into the container each time it starts. Saving restarts the app.">
+        <FilesEditor files={files} onChange={setFiles} />
+      </Section>
+
+      <Section title="Saved folders" description="Their files are kept across deploys and restarts. Saving restarts the app.">
+        <VolumesEditor volumes={volumes} onChange={setVolumes} />
       </Section>
 
       {error && <Alert>{error}</Alert>}
@@ -420,5 +483,143 @@ function AppSettings({ app, onSaved }: { app: Detail; onSaved: (msg: string) => 
         </Button>
       </div>
     </form>
+  );
+}
+
+/** The app's addresses: the main one, extra ones (same app or a redirect), and whether DNS is ready. */
+function Addresses({ app, onChange }: { app: Detail; onChange: () => void }) {
+  const zones = useZones();
+  const [dns, setDns] = useState<DnsCheck[] | null>(null);
+  const [host, setHost] = useState("");
+  const [redirect, setRedirect] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const check = useCallback(() => {
+    api<{ checks: DnsCheck[] }>(`/apps/${app.id}/dns`).then((r) => setDns(r.checks), () => setDns([]));
+  }, [app.id]);
+  const hostsKey = [app.hostname, ...app.domains.map((d) => d.hostname)].join(",");
+  useEffect(() => {
+    check();
+  }, [check, hostsKey]);
+
+  async function run(name: string, fn: () => Promise<unknown>) {
+    setBusy(name);
+    setError(null);
+    try {
+      await fn();
+      onChange();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (!app.hostname)
+    return <Alert tone="info">This app has no public address. Set a main address in Settings first; then you can add more here.</Alert>;
+
+  const status = (h: string) => dns?.find((c) => c.hostname === h);
+  const external = dns?.filter((c) => !c.managed && !c.ok) ?? [];
+
+  const row = (hostname: string, label: string, extra?: React.ReactNode) => {
+    const st = status(hostname);
+    return (
+      <li key={hostname} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2.5 text-sm">
+        <span className="min-w-0">
+          <a href={`https://${hostname}`} target="_blank" rel="noreferrer" className="font-medium">
+            {hostname}
+          </a>
+          <span className="ml-2 text-xs text-zinc-500">{label}</span>
+        </span>
+        <span className="flex items-center gap-3">
+          <span className={cx("text-xs", !st ? "text-zinc-500" : st.ok ? "text-emerald-300" : "text-amber-300")}>
+            {!st ? "Checking DNS…" : st.ok ? "DNS ready" : st.managed ? "DNS updating" : "Waiting for your DNS record"}
+          </span>
+          {extra}
+        </span>
+      </li>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      <Section title="Addresses" description="Every address gets HTTPS by itself once its DNS leads here." actions={<Button size="sm" variant="ghost" onClick={check}>Check DNS again</Button>}>
+        <ul className="space-y-2">
+          {row(app.hostname, "main address")}
+          {app.domains.map((d) =>
+            row(
+              d.hostname,
+              d.redirect ? `redirects to ${app.hostname}` : "shows the same app",
+              <>
+                <Button size="sm" variant="ghost" loading={busy === `r${d.id}`} onClick={() => run(`r${d.id}`, () => api(`/domains/${d.id}`, { method: "PATCH", body: { redirect: !d.redirect } }))}>
+                  {d.redirect ? "Show the app instead" : "Redirect instead"}
+                </Button>
+                <Button size="sm" variant="ghost" aria-label={`Remove ${d.hostname}`} loading={busy === `d${d.id}`} onClick={() => window.confirm(`Remove ${d.hostname}?`) && run(`d${d.id}`, () => api(`/domains/${d.id}`, { method: "DELETE" }))}>
+                  ✕
+                </Button>
+              </>,
+            ),
+          )}
+        </ul>
+      </Section>
+
+      {external.length > 0 && (
+        <Section title="Add these DNS records" description="These domains' DNS isn't on your Cloudflare account, so add the records where you manage the domain (your registrar's DNS page). It can take a few minutes to an hour to work.">
+          <div className="table-wrap overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs text-zinc-500">
+                <tr>
+                  <th className="py-1.5 pr-4 font-medium">Type</th>
+                  <th className="py-1.5 pr-4 font-medium">Name</th>
+                  <th className="py-1.5 pr-4 font-medium">Value</th>
+                  <th className="py-1.5 font-medium">Now</th>
+                </tr>
+              </thead>
+              <tbody className="font-mono text-xs">
+                {external.map((c) => (
+                  <tr key={c.hostname} className="border-t border-zinc-800">
+                    <td className="py-2 pr-4">{c.expected?.type}</td>
+                    <td className="py-2 pr-4">{c.hostname}</td>
+                    <td className="py-2 pr-4">{c.expected?.value}</td>
+                    <td className="py-2 text-zinc-500">{c.found.length ? c.found.join(", ") : "no record"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="hint mt-2">Remove any other A or AAAA records for those names, or some visitors will end up elsewhere.</p>
+        </Section>
+      )}
+
+      <Section title="Add an address">
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            run("add", async () => {
+              await api(`/apps/${app.id}/domains`, { body: { hostname: host, redirect } });
+              setHost("");
+              setRedirect(false);
+            });
+          }}
+        >
+          <div className="flex flex-wrap gap-2">
+            <input aria-label="Address" className="input flex-1 font-mono" placeholder={`www.${zones?.main ?? "example.com"}`} value={host} onChange={(e) => setHost(e.target.value)} required />
+            <Button type="submit" variant="primary" loading={busy === "add"}>
+              Add
+            </Button>
+          </div>
+          <label className="flex items-center gap-2 text-sm text-zinc-300">
+            <input type="checkbox" className="size-4 accent-indigo-500" checked={redirect} onChange={(e) => setRedirect(e.target.checked)} />
+            Send visitors to {app.hostname} (a redirect, for example www → the bare domain)
+          </label>
+          <p className="hint">
+            <AddressHint zones={zones} />
+          </p>
+        </form>
+      </Section>
+      {error && <Alert>{error}</Alert>}
+    </div>
   );
 }

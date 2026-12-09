@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { BUILDS_DIR, DATA_DIR, DB_FILE, UPLOADS_DIR } from "./config.ts";
+import { BACKUPS_DIR, BUILDS_DIR, DATA_DIR, DB_FILE, UPLOADS_DIR } from "./config.ts";
 
-for (const dir of [DATA_DIR, UPLOADS_DIR, BUILDS_DIR]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+for (const dir of [DATA_DIR, UPLOADS_DIR, BUILDS_DIR, BACKUPS_DIR]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
 export const db = new DatabaseSync(DB_FILE);
 
@@ -59,7 +59,51 @@ db.exec(`
     finished_at TEXT
   );
   CREATE INDEX IF NOT EXISTS deployments_app ON deployments(app_id, id DESC);
+
+  -- Extra addresses of an app, next to its main one (apps.hostname).
+  CREATE TABLE IF NOT EXISTS domains (
+    id         INTEGER PRIMARY KEY,
+    app_id     INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    hostname   TEXT NOT NULL UNIQUE,
+    zone_id    TEXT,                       -- Cloudflare zone, or NULL when DNS is elsewhere
+    record_id  TEXT,
+    redirect   INTEGER NOT NULL DEFAULT 0, -- 1: sends visitors to the main address
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS databases (
+    id          INTEGER PRIMARY KEY,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    engine      TEXT NOT NULL,             -- mysql | postgres | redis
+    version     TEXT NOT NULL,
+    db_name     TEXT NOT NULL,
+    username    TEXT NOT NULL,
+    secrets     TEXT NOT NULL,             -- encrypted JSON: password, rootPassword
+    memory_mb   INTEGER NOT NULL,
+    local_port  INTEGER,                   -- published on 127.0.0.1 only, for SSH tunnels
+    status      TEXT NOT NULL,             -- starting | running | stopped | failed
+    error       TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS app_databases (
+    app_id      INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+    PRIMARY KEY (app_id, database_id)
+  );
 `);
+
+/** Adds a column to an existing table, for databases made by an older version. */
+function addColumn(table: string, column: string, definition: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+addColumn("apps", "dns_zone_id", "TEXT");
+addColumn("apps", "build_env", "TEXT NOT NULL DEFAULT '[]'"); // names of variables also passed to the build
+addColumn("apps", "files", "TEXT"); // encrypted JSON: [{ path, content }]
+addColumn("apps", "volumes", "TEXT NOT NULL DEFAULT '[]'"); // folders kept across deploys
 
 // A deploy can't survive a panel restart: mark anything that was in flight as failed.
 db.prepare(
